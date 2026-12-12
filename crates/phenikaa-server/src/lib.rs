@@ -6,6 +6,8 @@ pub mod google;
 pub mod sync;
 pub mod web;
 
+pub mod pages;
+
 pub use config::ServerConfig;
 pub use crypto::TokenVault;
 pub use db::Database;

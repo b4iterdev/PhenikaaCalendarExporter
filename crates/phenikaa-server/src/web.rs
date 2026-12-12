@@ -8,45 +8,32 @@ use axum::{
     http::{header, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
-    Router,
+    Json, Router,
 };
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 
-const LANDING_PAGE_HTML: &str = r#"<!DOCTYPE html>
-<html lang="vi">
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Phenikaa Calendar Exporter</title>
-    <link rel="stylesheet" href="/static/styles.css">
-</head>
-<body class="bg-gray-50 text-gray-900 font-sans antialiased min-h-screen flex flex-col items-center justify-center p-4">
-    <div class="max-w-xl w-full bg-white rounded-xl shadow-md border border-gray-100 p-8">
-        <h1 class="text-2xl font-bold text-gray-900 mb-2">Phenikaa Calendar Exporter</h1>
-        <p class="text-gray-600 mb-6 text-sm">
-            Tự động đồng bộ lịch học và lịch thi từ cổng sinh viên Phenikaa sang Google Calendar, Apple Calendar, và Outlook.
-        </p>
-        <div class="border-t border-gray-100 pt-6 space-y-4">
-            <div class="flex items-center justify-between text-sm">
-                <span class="text-gray-500">Service Status</span>
-                <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800">
-                    Online (Rust Core)
-                </span>
-            </div>
-            <div class="flex items-center justify-between text-sm">
-                <span class="text-gray-500">API Documentation</span>
-                <a href="/api/v1/health" class="text-blue-600 hover:text-blue-800 font-medium">/api/v1/health</a>
-            </div>
-        </div>
-    </div>
-</body>
-</html>
-"#;
+use crate::pages;
 
-pub async fn root_handler() -> Html<&'static str> {
-    Html(LANDING_PAGE_HTML)
+pub async fn healthz_handler() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": true }))
+}
+
+pub async fn root_handler() -> Html<String> {
+    Html(pages::home_page())
+}
+
+pub async fn about_handler() -> Html<String> {
+    Html(pages::about_page())
+}
+
+pub async fn privacy_handler() -> Html<String> {
+    Html(pages::privacy_page())
+}
+
+pub async fn terms_handler() -> Html<String> {
+    Html(pages::terms_page())
 }
 
 pub async fn download_export(
@@ -104,14 +91,31 @@ pub fn create_app(
         google_service,
     };
 
-    let static_dir = std::env::current_dir()
-        .map(|p| p.join("server/static"))
-        .unwrap_or_else(|_| "server/static".into());
+    let static_dir = std::env::var_os("PHENIKAA_STATIC_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                exe.parent()
+                    .map(|bin| bin.join("../share/phenikaa/static"))
+                    .filter(|p| p.join("styles.css").is_file())
+            })
+        })
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.join("server/static"))
+                .filter(|p| p.join("styles.css").is_file())
+        })
+        .unwrap_or_else(|| "server/static".into());
 
     let conf = config.clone();
 
     Router::new()
+        .route("/healthz", get(healthz_handler))
         .route("/", get(root_handler))
+        .route("/about", get(about_handler))
+        .route("/privacy", get(privacy_handler))
+        .route("/terms", get(terms_handler))
         .route(
             "/exports/{session_id}/{filename}",
             get(move |p| download_export(p, conf.clone())),

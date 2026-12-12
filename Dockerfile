@@ -24,15 +24,16 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 1000 phenikaa \
+    && mkdir -p /data /usr/local/share/phenikaa/static \
+    && chown -R phenikaa:phenikaa /data /usr/local/share/phenikaa
 
 COPY --from=rust-builder /build/target/release/phenikaa-server /usr/local/bin/phenikaa-calendar-server
 COPY --from=rust-builder /build/target/release/phenikaa-cli /usr/local/bin/phenikaa-calendar
-COPY --from=css-builder /build/server/static/styles.css /app/server/static/styles.css
+COPY --chown=phenikaa:phenikaa --from=css-builder /build/server/static/styles.css /usr/local/share/phenikaa/static/styles.css
+ENV PHENIKAA_STATIC_DIR=/usr/local/share/phenikaa/static
 
-RUN useradd --create-home --uid 1000 phenikaa \
-    && mkdir -p /data \
-    && chown -R phenikaa:phenikaa /data /app
 USER phenikaa
 
 VOLUME /data

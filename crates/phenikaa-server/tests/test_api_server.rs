@@ -39,10 +39,31 @@ async fn test_health_and_session_routes() {
     assert_eq!(json["ok"], true);
     assert_eq!(json["data"]["status"], "ok");
 
-    // 2. Landing page
+    let req = Request::builder().uri("/healthz").body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["ok"], true);
+
+    // 2. Landing page uses the real frontend stylesheet
     let req = Request::builder().uri("/").body(Body::empty()).unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("/static/styles.css"));
+    assert!(html.contains("site-header"));
+    assert!(html.contains("export-shell"));
+
+    for path in ["/about", "/privacy", "/terms"] {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("/static/styles.css"), "{path}");
+    }
 
     // 3. Path traversal rejection
     let req = Request::builder()
