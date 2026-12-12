@@ -1,10 +1,9 @@
 use crate::config::{academic_year_range, ServerConfig};
-use crate::crypto::TokenVault;
+use crate::crypto::{token_fingerprint, TokenVault};
 use crate::db::{Database, Session};
 use crate::google::GoogleCalendarService;
 use chrono::{DateTime, NaiveDate, Utc};
-use phenikaa_core::{fetch_calendar, write_ics, BootstrapSession, CalendarEvent};
-use std::collections::HashMap;
+use phenikaa_core::{fetch_calendar, write_ics, CalendarEvent, EduOneSession};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -34,6 +33,38 @@ pub struct SyncResult {
     pub detail: String,
 }
 
+pub fn encode_eduone_credentials(session: &EduOneSession) -> Result<String, serde_json::Error> {
+    if let Some(ref refresh) = session.refresh_token {
+        if !refresh.trim().is_empty() {
+            return serde_json::to_string(&serde_json::json!({
+                "access_token": session.access_token,
+                "refresh_token": refresh,
+            }));
+        }
+    }
+    Ok(session.access_token.clone())
+}
+
+pub fn decode_eduone_credentials(decrypted: &str, profile_id: Option<&str>) -> EduOneSession {
+    if decrypted.starts_with('{') {
+        if let Ok(mut parsed) = serde_json::from_str::<EduOneSession>(decrypted) {
+            if !parsed.access_token.trim().is_empty() {
+                if parsed.profile_id.is_none() {
+                    parsed.profile_id = profile_id.map(String::from);
+                }
+                return parsed;
+            }
+        }
+    }
+    EduOneSession {
+        access_token: decrypted.to_string(),
+        refresh_token: None,
+        profile_id: profile_id.map(String::from),
+        student_profile_info_ids: Vec::new(),
+        extra: Default::default(),
+    }
+}
+
 #[derive(Clone)]
 pub struct SyncEngine {
     config: ServerConfig,
@@ -59,6 +90,10 @@ impl SyncEngine {
             wake_notify: Arc::new(Notify::new()),
             forced_queue: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn vault(&self) -> &TokenVault {
+        &self.vault
     }
 
     pub async fn request_sync(&self, session_id: &str) {
@@ -211,32 +246,8 @@ impl SyncEngine {
             .token_encrypted
             .as_deref()
             .ok_or_else(|| SyncError::NeedsHuman("session requires interactive login".into()))?;
-        let user_id = session
-            .phenikaa_user_id
-            .as_deref()
-            .ok_or_else(|| SyncError::NeedsHuman("missing phenikaa_user_id".into()))?;
-
         let decrypted = self.vault.decrypt(encrypted)?;
-        let (token_jwt, auth_cookie) = if decrypted.starts_with('{') && decrypted.contains("tokenJWT") {
-            let val: serde_json::Value = serde_json::from_str(&decrypted)?;
-            let tok = val["tokenJWT"].as_str().unwrap_or("").to_string();
-            let cookie = val.get("authCookie").and_then(|c| c.as_str()).map(String::from);
-            (tok, cookie)
-        } else {
-            (decrypted, None)
-        };
-
-        let mut extra = HashMap::new();
-        if let Some(cookie) = auth_cookie {
-            extra.insert("authCookie".to_string(), serde_json::Value::String(cookie));
-        }
-
-        let bootstrap = BootstrapSession {
-            user_id: user_id.to_string(),
-            token_jwt,
-            root_path: None,
-            extra,
-        };
+        let mut eduone = decode_eduone_credentials(&decrypted, session.phenikaa_user_id.as_deref());
 
         let (default_start, default_end) = academic_year_range(None);
         let start = match &session.range_start {
@@ -248,7 +259,21 @@ impl SyncEngine {
             None => default_end,
         };
 
-        let events = fetch_calendar(&bootstrap, start, end, None, None).await?;
+        let (events, refreshed) = fetch_calendar(&mut eduone, start, end, None, None).await?;
+
+        if refreshed {
+            let stored = encode_eduone_credentials(&eduone)?;
+            let enc = self.vault.encrypt(&stored);
+            let fp = token_fingerprint(Some(&eduone.access_token)).unwrap_or_default();
+            let profile_id = eduone
+                .profile_id
+                .as_deref()
+                .or(session.phenikaa_user_id.as_deref())
+                .unwrap_or("student");
+            self.database
+                .update_session_credentials(&session.id, profile_id, &enc, &fp)
+                .await?;
+        }
 
         // Write outputs atomically
         let session_export_dir = self.config.exports_dir().join(&session.id);
@@ -280,6 +305,6 @@ impl SyncEngine {
             }
         }
 
-        Ok((events, false, detail))
+        Ok((events, refreshed, detail))
     }
 }

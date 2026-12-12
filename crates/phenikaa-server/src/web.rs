@@ -26,7 +26,7 @@ const LANDING_PAGE_HTML: &str = r#"<!DOCTYPE html>
     <div class="max-w-xl w-full bg-white rounded-xl shadow-md border border-gray-100 p-8">
         <h1 class="text-2xl font-bold text-gray-900 mb-2">Phenikaa Calendar Exporter</h1>
         <p class="text-gray-600 mb-6 text-sm">
-            Tự động đồng bộ lịch học và lịch thi từ cổng sinh viên Phenikaa sang Google Calendar, Apple Calendar, và Outlook.
+            Tự động đồng bộ lịch học và lịch thi từ cổng sinh viên Phenikaa EduOne (<code>student.eduone.edu.vn</code>) sang Google Calendar, Apple Calendar, và Outlook.
         </p>
         <div class="border-t border-gray-100 pt-6 space-y-4">
             <div class="flex items-center justify-between text-sm">

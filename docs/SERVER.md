@@ -65,8 +65,8 @@ For external OAuth projects in **Testing**, refresh tokens with Calendar access 
 
 The public home page provides **Public export** without requiring an account. After authentication, the dashboard provides the retained-session management tools and can also offer **Download without syncing**, which accepts exactly one Phenikaa authentication source:
 
-- Paste a saved authenticated `index.aspx` response containing `AXYZCLRVN`.
-- Enter both the portal `userId` and raw `tokenJWT` manually.
+- Enter your EduOne email and password (exchanged immediately for temporary tokens and never stored).
+- Enter your EduOne `access_token` (and optional `refresh_token`) manually.
 
 Here, “bootstrap HTML” means the authenticated portal response, not the Bootstrap CSS framework. Submitted credentials remain in process memory only for that request; the server does not add them to SQLite, retain the HTML, create a browser profile, request a background sync, or contact Google. The request uses the signed public export token or the normal application CSRF token as appropriate. The response is `phenikaa-calendar-export.zip` containing `calendar.json`, `calendar.xlsx`, and `calendar.ics`, with `Cache-Control: no-store`. The form body is limited to 1 MiB.
 

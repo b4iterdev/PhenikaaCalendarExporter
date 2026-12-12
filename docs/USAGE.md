@@ -35,8 +35,8 @@ Exactly one authentication source is required.
 |---|---|
 | `--browser-login` | Open Chromium, capture credentials into `.auth.json`, and export. |
 | `--auth-json PATH` | Read credentials from a private JSON file. |
-| `--bootstrap-html PATH` | Decode credentials from a saved authenticated `index.aspx` response. |
-| `--cache-dir PATH` | Recover credentials from a Chromium `Cache_Data` directory. |
+| `--email EMAIL` | Sign in directly with EduOne email & password (prompts securely or reads `PHENIKAA_EDUONE_PASSWORD`; never stored). |
+| `--save-auth PATH` | Optional path to save captured EduOne tokens (`0600`) when using `--email`. |
 | `--start YYYY-MM-DD` | Inclusive range start; required. |
 | `--end YYYY-MM-DD` | Inclusive range end; required. |
 | `--out-dir DIR` | Output directory; default `exports`. |
@@ -69,7 +69,7 @@ The JSON is normalized source data. XLSX includes Date, weekday, start/end time,
 
 ## Web export without syncing
 
-In server mode, open the public home page and use the **Public export** tab. No account is required. Supply either a saved authenticated `index.aspx` response or both `userId` and `tokenJWT`, then choose the inclusive date range.
+In server mode, open the public home page and use the **Public export** tab. No account is required. Supply either your EduOne email and password or your EduOne `access_token` (and optional `refresh_token`), then choose the inclusive date range.
 
 The browser downloads `phenikaa-calendar-export.zip` with `calendar.json`, `calendar.xlsx`, and `calendar.ics`. This one-shot path does not create a retained Phenikaa session, start background synchronization, or connect to Google Calendar.
 

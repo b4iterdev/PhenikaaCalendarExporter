@@ -1,16 +1,17 @@
-pub mod cache;
 pub mod client;
 pub mod crypto;
 pub mod ics;
 pub mod models;
 pub mod xlsx;
 
-pub use cache::{default_cache_dir, extract_auth_from_cache};
-pub use client::{export_calendar_files, fetch_calendar, wait_for_outbound_slot, ClientError};
+pub use client::{
+    convert_eduone_events, export_calendar_files, fetch_calendar, fetch_student_profile,
+    login_with_credentials, wait_for_outbound_slot, ClientError, RawEduOneEvent,
+};
 pub use crypto::{
-    decode_bootstrap_blob, parse_bootstrap_html, xor_b64_decode, xor_b64_encode, BootstrapSession,
-    CryptoError, BOOTSTRAP_KEY, CALENDAR_ACTION, CALENDAR_ACTION_KEY, CALENDAR_API_PATH,
-    PORTAL_BASE_URL, RESPONSE_KEY, TIMEZONE,
+    CryptoError, EduOneSession, API_BASE_URL, API_VERSION_PATH, CALENDAR_EVENTS_PATH,
+    CHECK_AUTH_API_PATH, CLIENT_DOMAIN, LOGIN_API_PATH, PORTAL_BASE_URL, PROFILE_INFOS_API_PATH,
+    PROFILE_TYPE, STUDY_MERGE_GAP_MINUTES, TIMEZONE, USERS_ME_API_PATH,
 };
 pub use ics::{generate_ics, write_ics};
 pub use models::{clean_html_breaks, normalize_events, CalendarEvent, ExportSummary};

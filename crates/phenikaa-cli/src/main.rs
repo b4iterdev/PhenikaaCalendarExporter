@@ -1,17 +1,17 @@
 use chrono::NaiveDate;
 use clap::Parser;
 use phenikaa_core::{
-    default_cache_dir, export_calendar_files, extract_auth_from_cache, parse_bootstrap_html,
-    BootstrapSession, PORTAL_BASE_URL,
+    export_calendar_files, login_with_credentials, EduOneSession, API_BASE_URL,
 };
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "phenikaa-calendar",
-    about = "Export an authenticated Phenikaa learning calendar to XLSX, ICS, and JSON"
+    about = "Export an authenticated Phenikaa EduOne learning calendar to XLSX, ICS, and JSON"
 )]
 struct Args {
     /// Inclusive start date, YYYY-MM-DD
@@ -22,17 +22,17 @@ struct Args {
     #[arg(long, value_parser = parse_date)]
     end: NaiveDate,
 
-    /// Private JSON containing userId and tokenJWT
-    #[arg(long)]
+    /// Private JSON containing EduOne access_token (and optional refresh_token)
+    #[arg(long, conflicts_with = "email")]
     auth_json: Option<PathBuf>,
 
-    /// Authenticated saved index.aspx HTML containing AXYZCLRVN
-    #[arg(long)]
-    bootstrap_html: Option<PathBuf>,
+    /// EduOne email/username (reads PHENIKAA_EDUONE_PASSWORD or prompts; never stored)
+    #[arg(long, conflicts_with = "auth_json")]
+    email: Option<String>,
 
-    /// Chromium Cache_Data directory containing the authenticated index page
+    /// Optional path to save captured tokens (mode 0600 on Unix) when using --email
     #[arg(long)]
-    cache_dir: Option<PathBuf>,
+    save_auth: Option<PathBuf>,
 
     /// Output directory
     #[arg(long, default_value = "exports")]
@@ -46,8 +46,8 @@ struct Args {
     #[arg(long, default_value = "Phenikaa Learning Calendar")]
     calendar_name: String,
 
-    /// Portal base URL
-    #[arg(long, default_value = PORTAL_BASE_URL)]
+    /// EduOne API base URL
+    #[arg(long, default_value = API_BASE_URL)]
     base_url: String,
 }
 
@@ -55,34 +55,45 @@ fn parse_date(s: &str) -> Result<NaiveDate, String> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| format!("dates must use YYYY-MM-DD: {e}"))
 }
 
-fn load_session(args: &Args) -> Result<BootstrapSession, Box<dyn std::error::Error>> {
+fn save_session_json(path: &PathBuf, session: &EduOneSession) -> Result<(), io::Error> {
+    let payload = serde_json::to_string_pretty(session).unwrap_or_default() + "\n";
+    fs::write(path, payload)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+async fn load_session(args: &Args) -> Result<EduOneSession, Box<dyn std::error::Error>> {
     if let Some(ref path) = args.auth_json {
         let content = fs::read_to_string(path)?;
-        let session: BootstrapSession = serde_json::from_str(&content)?;
-        if session.user_id.is_empty() || session.token_jwt.is_empty() {
-            return Err("authentication JSON is missing userId or tokenJWT".into());
+        let session: EduOneSession = serde_json::from_str(&content)?;
+        session.validate()?;
+        return Ok(session);
+    }
+
+    if let Some(ref email) = args.email {
+        let password = match std::env::var("PHENIKAA_EDUONE_PASSWORD") {
+            Ok(pw) if !pw.is_empty() => pw,
+            _ => {
+                eprint!("EduOne password for {email}: ");
+                io::stderr().flush()?;
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                line.trim_end_matches(&['\r', '\n'][..]).to_string()
+            }
+        };
+        let session = login_with_credentials(email, &password, Some(&args.base_url), None).await?;
+        if let Some(ref save_path) = args.save_auth {
+            save_session_json(save_path, &session)?;
+            eprintln!("Tokens saved to {} (mode 0600).", save_path.display());
         }
         return Ok(session);
     }
 
-    if let Some(ref path) = args.bootstrap_html {
-        let content = fs::read_to_string(path)?;
-        let session = parse_bootstrap_html(&content)?;
-        return Ok(session);
-    }
-
-    if let Some(ref dir) = args.cache_dir {
-        let session = extract_auth_from_cache(dir)?;
-        return Ok(session);
-    }
-
-    if let Some(def_dir) = default_cache_dir() {
-        if let Ok(session) = extract_auth_from_cache(&def_dir) {
-            return Ok(session);
-        }
-    }
-
-    Err("no credentials provided and none found in Chromium cache. Provide --auth-json, --bootstrap-html, or --cache-dir".into())
+    Err("no credentials provided. Provide --auth-json or --email".into())
 }
 
 #[tokio::main]
@@ -94,7 +105,7 @@ async fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let session = match load_session(&args) {
+    let mut session = match load_session(&args).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error loading credentials: {e}");
@@ -103,7 +114,7 @@ async fn main() -> ExitCode {
     };
 
     match export_calendar_files(
-        &session,
+        &mut session,
         args.start,
         args.end,
         &args.out_dir,
