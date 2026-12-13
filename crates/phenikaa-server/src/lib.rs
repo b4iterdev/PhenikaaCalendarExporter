@@ -7,6 +7,8 @@ pub mod sync;
 pub mod web;
 
 pub mod pages;
+pub mod session;
+pub mod ui;
 
 pub use config::ServerConfig;
 pub use crypto::TokenVault;

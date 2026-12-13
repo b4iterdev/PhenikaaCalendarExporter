@@ -1,0 +1,456 @@
+use crate::crypto::TokenVault;
+use crate::db::Database;
+use crate::google::{authorization_url, GoogleCalendarService, GoogleOAuthConfig, APP_CREATED_SCOPE};
+use crate::pages;
+use crate::session::{pkce_challenge, random_token, SignedSessions, APP_COOKIE, GOOGLE_OAUTH_COOKIE};
+use crate::sync::SyncEngine;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Form, Router};
+use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::sync::Arc;
+
+pub const LOGIN_SCOPE: &str = "openid email profile https://www.googleapis.com/auth/calendar.app.created";
+const GOOGLE_CERTS: &str = "https://www.googleapis.com/oauth2/v3/certs";
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+#[derive(Clone)]
+pub struct WebState {
+    pub database: Database,
+    pub sync_engine: Arc<SyncEngine>,
+    pub google: Option<GoogleCalendarService>,
+    pub google_config: Option<GoogleOAuthConfig>,
+    pub sessions: SignedSessions,
+    pub vault: TokenVault,
+    pub http: reqwest::Client,
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix(name) {
+            if let Some(value) = value.strip_prefix('=') {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn set_cookie(name: &str, value: &str, max_age: i64) -> String {
+    format!("{name}={value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={max_age}")
+}
+
+fn clear_cookie(name: &str) -> String {
+    format!("{name}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0")
+}
+
+fn redirect(location: &str, cookies: &[String]) -> Response {
+    let mut builder = Response::builder().status(StatusCode::SEE_OTHER).header(header::LOCATION, location);
+    for cookie in cookies {
+        builder = builder.header(header::SET_COOKIE, cookie);
+    }
+    builder.body(axum::body::Body::empty()).unwrap()
+}
+
+fn html_page(status: StatusCode, body: String) -> Response {
+    (status, Html(body)).into_response()
+}
+
+fn esc(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+async fn identity(state: &WebState, headers: &HeaderMap) -> Option<Map<String, Value>> {
+    let token = cookie_value(headers, APP_COOKIE)?;
+    let claims = state.sessions.verify(&token)?;
+    if claims.get("auth_mode").and_then(|v| v.as_str()) != Some("google") {
+        return None;
+    }
+    let sub = claims.get("sub").and_then(|v| v.as_str())?;
+    let user = state.database.find_user(sub).await.ok()??;
+    let grant = state.database.get_google_user_grant(user.id).await.ok()??;
+    let google_sub = claims.get("google_sub").and_then(|v| v.as_str())?;
+    if grant.google_sub != google_sub {
+        return None;
+    }
+    Some(claims)
+}
+
+fn login_url(config: &GoogleOAuthConfig, state: &str, nonce: &str, challenge: &str) -> String {
+    let mut url = reqwest::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
+    url.query_pairs_mut()
+        .append_pair("client_id", &config.client_id)
+        .append_pair("redirect_uri", &config.redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("scope", LOGIN_SCOPE)
+        .append_pair("state", state)
+        .append_pair("nonce", nonce)
+        .append_pair("code_challenge", challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("access_type", "offline")
+        .append_pair("prompt", "consent");
+    url.to_string()
+}
+
+pub async fn start_google_login(State(state): State<WebState>) -> Response {
+    let Some(config) = &state.google_config else {
+        return html_page(StatusCode::SERVICE_UNAVAILABLE, "Google login is not configured".into());
+    };
+    let oauth_state = random_token(24);
+    let nonce = random_token(24);
+    let verifier = random_token(48);
+    let challenge = pkce_challenge(&verifier);
+    let mut claims = Map::new();
+    claims.insert("purpose".into(), json!("google_login"));
+    claims.insert("state".into(), json!(oauth_state));
+    claims.insert("nonce".into(), json!(nonce));
+    claims.insert("verifier".into(), json!(verifier));
+    let transaction = state.sessions.create(&claims, Some(600));
+    redirect(
+        &login_url(config, &oauth_state, &nonce, &challenge),
+        &[set_cookie(GOOGLE_OAUTH_COOKIE, &transaction, 600)],
+    )
+}
+
+#[derive(Deserialize)]
+pub struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+pub async fn finish_google_login(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    let Some(config) = &state.google_config else {
+        return html_page(StatusCode::SERVICE_UNAVAILABLE, "Google login is not configured".into());
+    };
+    let Some(transaction) = cookie_value(&headers, GOOGLE_OAUTH_COOKIE)
+        .and_then(|c| state.sessions.verify(&c))
+    else {
+        return html_page(StatusCode::BAD_REQUEST, "invalid Google login callback".into());
+    };
+    if transaction.get("purpose").and_then(|v| v.as_str()) != Some("google_login") {
+        return html_page(StatusCode::BAD_REQUEST, "invalid Google login callback".into());
+    }
+    let expected_state = transaction.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    let got_state = query.state.as_deref().unwrap_or("");
+    if expected_state != got_state || query.error.is_some() {
+        return redirect("/", &[clear_cookie(GOOGLE_OAUTH_COOKIE)]);
+    }
+    let Some(code) = query.code.as_deref() else {
+        return redirect("/", &[clear_cookie(GOOGLE_OAUTH_COOKIE)]);
+    };
+    let verifier = transaction.get("verifier").and_then(|v| v.as_str()).unwrap_or("");
+    let nonce = transaction.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+    let token = match exchange_login_code(&state.http, config, code, verifier).await {
+        Ok(token) => token,
+        Err(err) => return html_page(StatusCode::BAD_GATEWAY, esc(&err)),
+    };
+    let id_token = token.get("id_token").and_then(|v| v.as_str()).unwrap_or("");
+    let claims = match verify_google_id_token(&state.http, id_token, &config.client_id, nonce).await {
+        Ok(claims) => claims,
+        Err(err) => return html_page(StatusCode::BAD_GATEWAY, esc(&err)),
+    };
+    let subject = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+    if subject.is_empty() {
+        return html_page(StatusCode::BAD_GATEWAY, "Google sign-in failed".into());
+    }
+    let email = claims.get("email").and_then(|v| v.as_str()).unwrap_or("");
+    let name = claims
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if email.is_empty() { subject } else { email });
+    let access = token.get("access_token").and_then(|v| v.as_str()).unwrap_or("");
+    if access.is_empty() {
+        return html_page(StatusCode::BAD_GATEWAY, "Google did not return an access token".into());
+    }
+    let refresh = token.get("refresh_token").and_then(|v| v.as_str()).unwrap_or("");
+    let scope = token.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+    let expires_in = token.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
+    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339();
+    let stored = json!({
+        "access_token_encrypted": state.vault.encrypt(access),
+        "refresh_token_encrypted": state.vault.encrypt(refresh),
+        "has_refresh": !refresh.is_empty(),
+        "scope": scope,
+        "expires_at": expires_at,
+    });
+    let oidc_sub = format!("google:{subject}");
+    let user = match state.database.get_or_create_user(&oidc_sub, name).await {
+        Ok(user) => user,
+        Err(err) => return html_page(StatusCode::INTERNAL_SERVER_ERROR, esc(&err.to_string())),
+    };
+    if let Err(err) = state
+        .database
+        .save_google_user_grant(user.id, subject, email, &state.vault.encrypt(&stored.to_string()))
+        .await
+    {
+        return html_page(StatusCode::INTERNAL_SERVER_ERROR, esc(&err.to_string()));
+    }
+    let mut app_claims = Map::new();
+    app_claims.insert("sub".into(), json!(user.oidc_sub));
+    app_claims.insert("google_sub".into(), json!(subject));
+    app_claims.insert("name".into(), json!(user.display_name));
+    app_claims.insert("auth_mode".into(), json!("google"));
+    app_claims.insert("csrf".into(), json!(random_token(18)));
+    let app_session = state.sessions.create(&app_claims, None);
+    redirect(
+        "/dashboard",
+        &[
+            set_cookie(APP_COOKIE, &app_session, 8 * 60 * 60),
+            clear_cookie(GOOGLE_OAUTH_COOKIE),
+        ],
+    )
+}
+
+async fn exchange_login_code(
+    http: &reqwest::Client,
+    config: &GoogleOAuthConfig,
+    code: &str,
+    verifier: &str,
+) -> Result<Value, String> {
+    let res = http
+        .post(TOKEN_URL)
+        .form(&[
+            ("code", code),
+            ("code_verifier", verifier),
+            ("client_id", config.client_id.as_str()),
+            ("client_secret", config.client_secret.as_str()),
+            ("redirect_uri", config.redirect_uri.as_str()),
+            ("grant_type", "authorization_code"),
+        ])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        let body = res.text().await.unwrap_or_default();
+        return Err(format!("token exchange failed: {body}"));
+    }
+    res.json().await.map_err(|e| e.to_string())
+}
+
+async fn verify_google_id_token(
+    http: &reqwest::Client,
+    id_token: &str,
+    audience: &str,
+    nonce: &str,
+) -> Result<Map<String, Value>, String> {
+    let header = decode_header(id_token).map_err(|e| e.to_string())?;
+    let kid = header.kid.ok_or_else(|| "id_token missing kid".to_string())?;
+    let certs: Value = http
+        .get(GOOGLE_CERTS)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let keys = certs["keys"].as_array().ok_or_else(|| "certs missing keys".to_string())?;
+    let jwk = keys
+        .iter()
+        .find(|k| k["kid"].as_str() == Some(kid.as_str()))
+        .ok_or_else(|| "signing key not found".to_string())?;
+    let n = jwk["n"].as_str().ok_or_else(|| "jwk missing n".to_string())?;
+    let e = jwk["e"].as_str().ok_or_else(|| "jwk missing e".to_string())?;
+    let key = DecodingKey::from_rsa_components(n, e).map_err(|err| err.to_string())?;
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_audience(&[audience]);
+    validation.set_issuer(&["https://accounts.google.com", "accounts.google.com"]);
+    let data = decode::<Map<String, Value>>(id_token, &key, &validation).map_err(|err| err.to_string())?;
+    let got = data.claims.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+    if got != nonce {
+        return Err("Google nonce did not match".into());
+    }
+    Ok(data.claims)
+}
+
+pub async fn logout() -> Response {
+    redirect("/", &[clear_cookie(APP_COOKIE)])
+}
+
+pub async fn dashboard(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let sub = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+    let name = esc(claims.get("name").and_then(|v| v.as_str()).unwrap_or(sub));
+    let csrf = esc(claims.get("csrf").and_then(|v| v.as_str()).unwrap_or(""));
+    let user = match state.database.find_user(sub).await {
+        Ok(Some(user)) => user,
+        _ => return Redirect::temporary("/auth/login").into_response(),
+    };
+    let grant = state.database.get_google_user_grant(user.id).await.ok().flatten();
+    let email = esc(grant.as_ref().map(|g| g.email.as_str()).unwrap_or(""));
+    let session = state.database.get_session_by_owner(user.id).await.ok().flatten();
+    let google_block = match &session {
+        Some(session) => {
+            let connected = state
+                .database
+                .get_google_connection(&session.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            let status = if connected { "Connected" } else { "Not connected" };
+            let sid = esc(&session.id);
+            format!(
+                r#"<div class="session-section"><h3>Google Calendar</h3><p>{status}</p><div class="action-row"><a class="button button--primary" href="/auth/google/authorize?session_id={sid}">Connect Google Calendar</a><form method="post" action="/sessions/{sid}/sync"><input type="hidden" name="csrf" value="{csrf}"><button class="button button--quiet" type="submit">Sync now</button></form></div></div>"#
+            )
+        }
+        None => String::new(),
+    };
+    let session_block = match &session {
+        Some(session) => {
+            let label = esc(&session.label);
+            let status = esc(&session.status);
+            let err = esc(session.last_sync_error.as_deref().unwrap_or(""));
+            let last = esc(session.last_sync_at.as_deref().unwrap_or("never"));
+            format!(
+                r#"<article class="session-card"><div class="session-card__head"><h2>{label}</h2><span class="status">{status}</span></div><p>Last sync: {last}</p><p class="session-card__error">{err}</p>{google_block}</article>"#
+            )
+        }
+        None => format!(
+            r#"<section class="setup-card"><h2>New session</h2><p>Paste the Phenikaa user id and token from a signed-in portal page. The live browser login is not ported yet.</p><form method="post" action="/sessions"><input type="hidden" name="csrf" value="{csrf}"><label>Name <input name="label" value="Phenikaa account"></label><label>User ID <input name="user_id" autocomplete="off" required></label><label>Token JWT <input type="password" name="token" autocomplete="off" required></label><button class="button button--primary" type="submit">Save session</button></form></section>"#
+        ),
+    };
+    let body = format!(
+        r#"<main><section class="page-heading"><h1>Dashboard</h1><p class="page-description">Signed in as {name}. Google account {email}.</p><form method="post" action="/auth/logout"><button class="button button--quiet" type="submit">Sign out</button></form></section>{session_block}</main>"#
+    );
+    html_page(StatusCode::OK,    pages::layout("Dashboard", "dashboard", &body))
+}
+
+#[derive(Deserialize)]
+pub struct NewSessionForm {
+    csrf: String,
+    label: String,
+    user_id: String,
+    token: String,
+}
+
+pub async fn create_phenikaa_session(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(form): Form<NewSessionForm>,
+) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let csrf = claims.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
+    if csrf.is_empty() || csrf != form.csrf {
+        return html_page(StatusCode::FORBIDDEN, "invalid csrf".into());
+    }
+    let sub = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(user) = state.database.find_user(sub).await.ok().flatten() else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let (start, end) = crate::config::academic_year_range(None);
+    if let Err(err) = state
+        .database
+        .create_session(
+            &id,
+            user.id,
+            &form.label,
+            Some(&start.to_string()),
+            Some(&end.to_string()),
+            24.0,
+        )
+        .await
+    {
+        return html_page(StatusCode::CONFLICT, esc(&err.to_string()));
+    }
+    let fingerprint = crate::crypto::token_fingerprint(Some(&form.token)).unwrap_or_default();
+    if let Err(err) = state
+        .database
+        .update_session_credentials(&id, &form.user_id, &state.vault.encrypt(&form.token), &fingerprint)
+        .await
+    {
+        return html_page(StatusCode::INTERNAL_SERVER_ERROR, esc(&err.to_string()));
+    }
+    Redirect::to("/dashboard").into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SyncForm {
+    csrf: String,
+}
+
+pub async fn sync_now(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    Form(form): Form<SyncForm>,
+) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let csrf = claims.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
+    if csrf != form.csrf {
+        return html_page(StatusCode::FORBIDDEN, "invalid csrf".into());
+    }
+    state.sync_engine.request_sync(&session_id).await;
+    Redirect::to("/dashboard").into_response()
+}
+
+#[derive(Deserialize)]
+pub struct AuthorizeQuery {
+    session_id: String,
+}
+
+pub async fn start_calendar_oauth(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<AuthorizeQuery>,
+) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let Some(config) = &state.google_config else {
+        return html_page(StatusCode::SERVICE_UNAVAILABLE, "Google Calendar is not configured".into());
+    };
+    let sub = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(user) = state.database.find_user(sub).await.ok().flatten() else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let Some(session) = state.database.get_session_by_id(&query.session_id).await.ok().flatten() else {
+        return html_page(StatusCode::NOT_FOUND, "session not found".into());
+    };
+    if session.owner_user_id != user.id {
+        return html_page(StatusCode::NOT_FOUND, "session not found".into());
+    }
+    let oauth_state = random_token(32);
+    let mut tx = Map::new();
+    tx.insert("purpose".into(), json!("google_calendar"));
+    tx.insert("state".into(), json!(oauth_state));
+    tx.insert("session_id".into(), json!(session.id));
+    let transaction = state.sessions.create(&tx, Some(600));
+    let url = authorization_url(config, &oauth_state);
+    let _ = APP_CREATED_SCOPE;
+    redirect(&url, &[set_cookie(GOOGLE_OAUTH_COOKIE, &transaction, 600)])
+}
+
+pub fn ui_router(state: WebState) -> Router {
+    Router::new()
+        .route("/auth/login", get(start_google_login))
+        .route("/auth/google/callback", get(finish_google_login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/google/authorize", get(start_calendar_oauth))
+        .route("/dashboard", get(dashboard))
+        .route("/sessions", post(create_phenikaa_session))
+        .route("/sessions/{id}/sync", post(sync_now))
+        .with_state(state)
+}

@@ -15,6 +15,7 @@ pub struct AppState {
     pub database: Database,
     pub sync_engine: Arc<SyncEngine>,
     pub google_service: Option<crate::google::GoogleCalendarService>,
+    pub sessions: crate::session::SignedSessions,
 }
 
 #[derive(Serialize)]
@@ -195,33 +196,61 @@ pub async fn google_auth_url_handler(
 
 pub async fn google_callback_handler(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     axum::extract::Query(query): axum::extract::Query<GoogleCallbackQuery>,
 ) -> impl IntoResponse {
-    match &state.google_service {
-        Some(gsync) => {
-            // state is session_id
-            match gsync.exchange_code(&query.state, &query.code).await {
-                Ok(_) => {
-                    // Trigger initial sync
-                    state.sync_engine.request_sync(&query.state).await;
-                    ok_resp(serde_json::json!({
-                        "message": "Google Calendar connected successfully",
-                        "session_id": query.state
-                    }))
-                    .into_response()
-                }
-                Err(e) => err_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "oauth_exchange_failed",
-                    &e.to_string(),
-                )
-                .into_response(),
-            }
-        }
-        None => err_resp(
+    let Some(gsync) = &state.google_service else {
+        return err_resp(
             StatusCode::BAD_REQUEST,
             "not_configured",
             "Google OAuth is not configured on this server",
+        )
+        .into_response();
+    };
+    if let Some(cookie) = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            raw.split(';').find_map(|part| {
+                let part = part.trim();
+                part.strip_prefix("phenikaa_google_oauth=")
+                    .map(|v| v.to_string())
+            })
+        })
+    {
+        if let Some(tx) = state.sessions.verify(&cookie) {
+            if tx.get("purpose").and_then(|v| v.as_str()) == Some("google_calendar") {
+                let expected = tx.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                let session_id = tx.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+                if expected == query.state && !query.code.is_empty() && !session_id.is_empty() {
+                    if gsync.exchange_code(session_id, &query.code).await.is_ok() {
+                        state.sync_engine.request_sync(session_id).await;
+                    }
+                    let mut res = axum::response::Redirect::to("/dashboard").into_response();
+                    res.headers_mut().insert(
+                        axum::http::header::SET_COOKIE,
+                        axum::http::HeaderValue::from_static(
+                            "phenikaa_google_oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+                        ),
+                    );
+                    return res;
+                }
+            }
+        }
+    }
+    match gsync.exchange_code(&query.state, &query.code).await {
+        Ok(_) => {
+            state.sync_engine.request_sync(&query.state).await;
+            ok_resp(serde_json::json!({
+                "message": "Google Calendar connected successfully",
+                "session_id": query.state
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "oauth_exchange_failed",
+            &e.to_string(),
         )
         .into_response(),
     }

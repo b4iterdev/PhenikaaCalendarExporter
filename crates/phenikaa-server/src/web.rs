@@ -84,11 +84,31 @@ pub fn create_app(
     database: Database,
     sync_engine: Arc<SyncEngine>,
     google_service: Option<crate::google::GoogleCalendarService>,
+    vault: crate::crypto::TokenVault,
 ) -> Router {
     let app_state = AppState {
+        database: database.clone(),
+        sync_engine: sync_engine.clone(),
+        google_service: google_service.clone(),
+        sessions: crate::session::SignedSessions::new(vault_secret(&vault)),
+    };
+
+    let ui_state = crate::ui::WebState {
         database,
         sync_engine,
-        google_service,
+        google: google_service.clone(),
+        google_config: if config.google_oauth_configured() {
+            Some(crate::google::GoogleOAuthConfig {
+                client_id: config.google_client_id.clone(),
+                client_secret: config.google_client_secret.clone(),
+                redirect_uri: config.google_redirect_uri.clone(),
+            })
+        } else {
+            None
+        },
+        sessions: app_state.sessions.clone(),
+        vault,
+        http: reqwest::Client::new(),
     };
 
     let static_dir = std::env::var_os("PHENIKAA_STATIC_DIR")
@@ -121,6 +141,7 @@ pub fn create_app(
             get(move |p| download_export(p, conf.clone())),
         )
         .nest("/api/v1", api_router(app_state))
+        .merge(crate::ui::ui_router(ui_state))
         .nest_service("/static", ServeDir::new(static_dir))
         .layer(
             tower_http::set_header::SetResponseHeaderLayer::overriding(
@@ -141,4 +162,9 @@ pub fn create_app(
             ),
         )
         .layer(CorsLayer::permissive())
+}
+
+fn vault_secret(vault: &crate::crypto::TokenVault) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(vault.encrypt("phenikaa-session-key").as_bytes()).to_vec()
 }

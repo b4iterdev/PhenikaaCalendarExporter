@@ -10,7 +10,7 @@ fn policy_contact() -> String {
     std::env::var("PHENIKAA_POLICY_CONTACT").unwrap_or_else(|_| "the server operator".into())
 }
 
-fn layout(title: &str, active: &str, body: &str) -> String {
+pub fn layout(title: &str, active: &str, body: &str) -> String {
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><link rel="stylesheet" href="/static/styles.css"></head><body>{nav}{body}<footer><p><a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></p></footer></body></html>"#,
         title = esc(title),
@@ -28,9 +28,10 @@ fn nav(active: &str) -> String {
         format!(r#"<a class="{class}" href="{href}">{label}</a>"#)
     };
     format!(
-        r#"<header class="site-header"><a class="brand" href="/"><span class="brand-mark">P</span><span>PHENIKAA <b>CALENDAR</b></span></a><nav class="app-nav">{export}{about}</nav></header>"#,
+        r#"<header class="site-header"><a class="brand" href="/"><span class="brand-mark">P</span><span>PHENIKAA <b>CALENDAR</b></span></a><nav class="app-nav">{export}{about}{dashboard}</nav></header>"#,
         export = item("/", "home", "Quick export"),
         about = item("/about", "about", "About"),
+        dashboard = item("/dashboard", "dashboard", "Dashboard"),
     )
 }
 
@@ -43,7 +44,7 @@ pub fn home_page() -> String {
 <div class="export-copy">
 <h1>Your Phenikaa timetable,<br><em>in every calendar app</em></h1>
 <p class="hero-lede">Export classes and exams as .ics, .xlsx and .json. Google Calendar sync is optional. Your password is never stored.</p>
-<div class="action-row"><a class="button button--quiet" href="/about">How it works</a><a class="button button--primary" href="/api/v1/health">API health</a></div>
+<div class="action-row"><a class="button button--primary" href="/dashboard">Dashboard</a><a class="button button--quiet" href="/about">How it works</a><a class="button button--quiet" href="/api/v1/health">API health</a></div>
 </div>
 <div class="calendar-mark" aria-hidden="true"><span>AUG</span><strong>24</strong><small>06:45 · Machine learning</small></div>
 </section>

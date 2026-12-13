@@ -19,9 +19,9 @@ async fn test_health_and_session_routes() {
 
     let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
     let database = Database::connect(config.db_path()).await.unwrap();
-    let sync_engine = Arc::new(SyncEngine::new(config.clone(), database.clone(), vault, None));
+    let sync_engine = Arc::new(SyncEngine::new(config.clone(), database.clone(), vault.clone(), None));
 
-    let app = create_app(config, database, sync_engine, None);
+    let app = create_app(config, database, sync_engine, None, vault);
 
     // 1. Health check & security headers
     let req = Request::builder()
@@ -55,6 +55,7 @@ async fn test_health_and_session_routes() {
     assert!(html.contains("/static/styles.css"));
     assert!(html.contains("site-header"));
     assert!(html.contains("export-shell"));
+    assert!(html.contains("/dashboard"));
 
     for path in ["/about", "/privacy", "/terms"] {
         let req = Request::builder().uri(path).body(Body::empty()).unwrap();

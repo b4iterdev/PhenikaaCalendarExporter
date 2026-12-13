@@ -46,13 +46,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sync_engine = Arc::new(SyncEngine::new(
         config.clone(),
         database.clone(),
-        vault,
+        vault.clone(),
         google_service.clone(),
     ));
 
     sync_engine.clone().start_worker();
 
-    let app = create_app(config.clone(), database, sync_engine, google_service);
+    let app = create_app(config.clone(), database, sync_engine, google_service, vault);
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     tracing::info!("Phenikaa calendar server listening on http://{}", addr);

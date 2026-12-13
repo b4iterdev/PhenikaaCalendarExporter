@@ -1,0 +1,53 @@
+# Python to Rust port map
+
+Source of truth: `server/*.py` at git `88c6b7b` (last Python server, before `b6c24f5`).
+Rust crate: `crates/phenikaa-server`. Production auth is `PHENIKAA_SERVER_AUTH=google`.
+
+## Already in Rust
+
+- Calendar fetch, ICS, XLSX: `phenikaa-core`
+- SQLite schema: users, sessions, google_user_grants, sync_runs, google_connections, google_event_links, api_tokens
+- Partial DB: get/create user, one session per owner, credentials, due sessions, sync runs, google connection, event links
+- Google calendar sync worker and `exchange_code` into `google_connections`
+- API: `/api/v1/health`, sessions list/create/get, sync trigger, sync runs, `/google/auth_url`, `/google/callback`
+- Pages: `/`, `/about`, `/privacy`, `/terms`, `/healthz`, `/static/styles.css`
+
+## Slice 1 — signed cookie, Google login, dashboard (this change)
+
+Python: `SignedSessions` in `server/oidc.py`, `GoogleLoginService.login` in `server/google_login.py`, `_dashboard` in `server/web.py`.
+
+- HMAC-SHA256 cookie `phenikaa_session`, same payload shape as Python (`exp` + claims)
+- `GET /auth/login` starts Google OIDC + PKCE, cookie `phenikaa_google_oauth`
+- `GET /auth/google/callback` verifies the Google id_token (RS256, nonce, iss, aud), stores the user grant, sets the app cookie, redirects to `/dashboard`
+- `POST /auth/logout` clears the cookie
+- `GET /dashboard` lists the user's Phenikaa session and Google connection state
+- `POST /sessions` creates the one Phenikaa session (credentials pasted; Playwright stream is slice 3)
+- `POST /sessions/{id}/sync` queues a sync
+- `GET /auth/google/authorize` starts calendar OAuth for that session
+- Home page links to sign in / dashboard
+
+Not in this slice: OIDC mode, one-shot HTML export, developers/token UI, settings, account delete, pause/resume, language switch, MJPEG login, legacy primary-calendar cleanup scope.
+
+## Slice 2 — API parity
+
+Python `server/api_v1.py` routes still missing in Rust:
+
+- bearer auth, `GET /api/v1/me`
+- token create / list / revoke (`api_tokens` table exists, no Rust functions)
+- `PATCH` / `DELETE /api/v1/sessions/{id}`
+- session events, exports list, export download
+- `POST /api/v1/export/one-shot`
+- `GET /api/v1/status`, `GET /api/v1/openapi.json`
+- rate limit + `Retry-After`
+
+## Slice 3 — Phenikaa login stream
+
+Python `server/login_broker.py` + `phenikaa_login.py` (Playwright). Live browser, MJPEG `/sessions/{id}/stream`, cookie capture into the session row. No Rust equivalent. Either shell out to the existing script or drop the stream and keep pasted credentials.
+
+## Slice 4 — account and settings UI
+
+`/settings`, `/developers`, `/language`, `/account/google/pause`, `/account/google/resume`, `/account/delete`, range edit, disconnect. Needs slice 1's cookie and slice 2's token store.
+
+## Out of this map
+
+Web3 token gate, Celo credits. Different repo.
