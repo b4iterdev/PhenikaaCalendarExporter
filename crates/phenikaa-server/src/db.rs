@@ -703,6 +703,23 @@ impl Database {
         Ok(())
     }
 
+    pub async fn set_google_user_sync(&self, user_id: i64, enabled: bool) -> Result<(), DbError> {
+        sqlx::query("UPDATE google_user_grants SET sync_enabled = ? WHERE user_id = ?")
+            .bind(if enabled { 1 } else { 0 })
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_user(&self, user_id: i64) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn delete_session(&self, session_id: &str, owner_id: i64) -> Result<bool, DbError> {
         let res = sqlx::query("DELETE FROM sessions WHERE id = ? AND owner_user_id = ?")
             .bind(session_id)

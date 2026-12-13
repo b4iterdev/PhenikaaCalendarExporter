@@ -46,9 +46,17 @@ The old MJPEG stream (`server/login_broker.py`, CDP screencast, mouse and keyboa
 
 This slice restores `phenikaa_login.py` with `--profile`, `--out`, `--timeout`, `--headless`. The dashboard button `POST /sessions/portal-login` creates the session and runs that script, then stores `userId` and `tokenJWT`. The script opens a real browser window. The cluster image has the script and no Playwright, so the button fails there until Chromium is installed on that host. Paste-the-token still works.
 
-## Slice 4 — account and settings UI
+## Slice 4 — account and settings UI (this change)
 
-`/settings`, `/developers`, `/language`, `/account/google/pause`, `/account/google/resume`, `/account/delete`, range edit, disconnect. Needs slice 1's cookie and slice 2's token store.
+Signed-in pages:
+
+- `GET /settings` — session, pause or resume Google sync, disconnect the stored calendar connection, delete account
+- `POST /account/google/pause` and `/resume` — sets `google_user_grants.sync_enabled`. Does not call Google. Resume queues a sync when the session is active
+- `POST /sessions/{id}/google/disconnect` — deletes the local `google_connections` row. Does not revoke the Google token
+- `POST /account/delete` — requires the field `confirmation=DELETE`. Deletes the user, session, and local Google connection. Leaves the Google calendar in the user's account. The old hide/delete calendar choices are not ported
+- `GET /developers` — lists API tokens and revokes one. Creating a token is still `POST /api/v1/tokens` with the session cookie and `X-CSRF-Token`
+
+Not in this slice: `/language`, the old bilingual copy, and removing or hiding the Google calendar itself.
 
 ## Out of this map
 

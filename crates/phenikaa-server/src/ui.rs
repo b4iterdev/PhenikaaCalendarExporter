@@ -497,6 +497,194 @@ pub async fn start_portal_login(
     Redirect::to("/dashboard").into_response()
 }
 
+fn signed_in<'a>(claims: &'a Map<String, Value>) -> Option<(&'a str, &'a str)> {
+    let csrf = claims.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
+    let sub = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+    if csrf.is_empty() || sub.is_empty() {
+        None
+    } else {
+        Some((sub, csrf))
+    }
+}
+
+pub async fn settings_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let Some((sub, csrf)) = signed_in(&claims) else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let csrf = esc(csrf);
+    let Some(user) = state.database.find_user(sub).await.ok().flatten() else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let grant = state.database.get_google_user_grant(user.id).await.ok().flatten();
+    let sync_on = grant.as_ref().map(|g| g.sync_enabled != 0).unwrap_or(false);
+    let sync_form = if sync_on {
+        format!(r#"<form method="post" action="/account/google/pause"><input type="hidden" name="csrf" value="{csrf}"><button class="button button--quiet" type="submit">Pause Google sync</button></form>"#)
+    } else {
+        format!(r#"<form method="post" action="/account/google/resume"><input type="hidden" name="csrf" value="{csrf}"><button class="button button--primary" type="submit">Resume Google sync</button></form>"#)
+    };
+    let session = state.database.get_session_by_owner(user.id).await.ok().flatten();
+    let session_block = match &session {
+        Some(session) => {
+            let sid = esc(&session.id);
+            let label = esc(&session.label);
+            format!(
+                r#"<section class="settings-card"><h2>Phenikaa session</h2><p>{label}</p><form method="post" action="/sessions/{sid}/google/disconnect"><input type="hidden" name="csrf" value="{csrf}"><button class="button button--quiet" type="submit">Disconnect Google Calendar</button></form></section>"#
+            )
+        }
+        None => r#"<section class="settings-card"><h2>Phenikaa session</h2><p>No session connected.</p></section>"#.to_string(),
+    };
+    let body = format!(
+        r#"<main><section class="page-heading"><h1>Settings</h1></section>{session_block}<section class="settings-card"><h2>Google sync</h2><p>Pause stops scheduled sync. It does not revoke Google access and it does not change the calendar in Google.</p>{sync_form}</section><section class="settings-card"><h2>Delete account</h2><p>Deletes this app account, the Phenikaa session, and the stored Google connection. The Google calendar itself is left in place. Type DELETE to confirm.</p><form method="post" action="/account/delete"><input type="hidden" name="csrf" value="{csrf}"><label>Type DELETE <input name="confirmation" autocomplete="off" required></label><button class="button button--danger" type="submit">Delete account</button></form></section></main>"#
+    );
+    html_page(StatusCode::OK, pages::layout("Settings", "settings", &body))
+}
+
+#[derive(Deserialize)]
+pub struct CsrfForm {
+    csrf: String,
+}
+
+async fn require_csrf(state: &WebState, headers: &HeaderMap, csrf: &str) -> Result<crate::db::User, Response> {
+    let Some(claims) = identity(state, headers).await else {
+        return Err(Redirect::temporary("/auth/login").into_response());
+    };
+    let expected = claims.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
+    if expected.is_empty() || expected != csrf {
+        return Err(html_page(StatusCode::FORBIDDEN, "invalid csrf".into()));
+    }
+    let sub = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+    match state.database.find_user(sub).await.ok().flatten() {
+        Some(user) => Ok(user),
+        None => Err(Redirect::temporary("/auth/login").into_response()),
+    }
+}
+
+pub async fn pause_google(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let user = match require_csrf(&state, &headers, &form.csrf).await {
+        Ok(user) => user,
+        Err(resp) => return resp,
+    };
+    let _ = state.database.set_google_user_sync(user.id, false).await;
+    Redirect::to("/settings").into_response()
+}
+
+pub async fn resume_google(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let user = match require_csrf(&state, &headers, &form.csrf).await {
+        Ok(user) => user,
+        Err(resp) => return resp,
+    };
+    let _ = state.database.set_google_user_sync(user.id, true).await;
+    if let Ok(Some(session)) = state.database.get_session_by_owner(user.id).await {
+        if session.status == crate::db::STATUS_ACTIVE {
+            state.sync_engine.request_sync(&session.id).await;
+        }
+    }
+    Redirect::to("/settings").into_response()
+}
+
+pub async fn disconnect_google(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let user = match require_csrf(&state, &headers, &form.csrf).await {
+        Ok(user) => user,
+        Err(resp) => return resp,
+    };
+    let Ok(Some(session)) = state.database.get_session_by_id(&session_id).await else {
+        return html_page(StatusCode::NOT_FOUND, "session not found".into());
+    };
+    if session.owner_user_id != user.id {
+        return html_page(StatusCode::NOT_FOUND, "session not found".into());
+    }
+    let _ = state.database.delete_google_connection(&session_id).await;
+    Redirect::to("/settings").into_response()
+}
+
+#[derive(Deserialize)]
+pub struct DeleteAccountForm {
+    csrf: String,
+    confirmation: String,
+}
+
+pub async fn delete_account(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(form): Form<DeleteAccountForm>,
+) -> Response {
+    let user = match require_csrf(&state, &headers, &form.csrf).await {
+        Ok(user) => user,
+        Err(resp) => return resp,
+    };
+    if form.confirmation != "DELETE" {
+        return html_page(StatusCode::BAD_REQUEST, "type DELETE to confirm account deletion".into());
+    }
+    if let Ok(Some(session)) = state.database.get_session_by_owner(user.id).await {
+        let _ = state.database.delete_google_connection(&session.id).await;
+        let _ = state.database.delete_session(&session.id, user.id).await;
+    }
+    let _ = state.database.delete_user(user.id).await;
+    redirect("/", &[clear_cookie(APP_COOKIE)])
+}
+
+pub async fn developers_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let Some((sub, csrf)) = signed_in(&claims) else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let csrf = esc(csrf);
+    let Some(user) = state.database.find_user(sub).await.ok().flatten() else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let tokens = state.database.list_api_tokens(user.id).await.unwrap_or_default();
+    let rows = if tokens.is_empty() {
+        "<p>No API tokens yet.</p>".to_string()
+    } else {
+        tokens
+            .iter()
+            .map(|token| {
+                let name = esc(token["name"].as_str().unwrap_or(""));
+                let prefix = esc(token["prefix"].as_str().unwrap_or(""));
+                let id = esc(token["id"].as_str().unwrap_or(""));
+                format!(r#"<li><strong>{name}</strong> <code>{prefix}</code> <form method="post" action="/developers/tokens/{id}/revoke"><input type="hidden" name="csrf" value="{csrf}"><button class="button button--quiet" type="submit">Revoke</button></form></li>"#)
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    let body = format!(
+        r#"<main><section class="page-heading"><h1>Developers</h1><p class="page-description">API tokens. Create one with POST /api/v1/tokens while signed in, sending header X-CSRF-Token. The secret is shown once.</p><p>CSRF for this session: <code>{csrf}</code></p></section><section class="settings-card"><h2>Tokens</h2><ul>{rows}</ul><p><a href="/api/v1/openapi.json">OpenAPI</a></p></section></main>"#
+    );
+    html_page(StatusCode::OK, pages::layout("Developers", "developers", &body))
+}
+
+pub async fn revoke_token_form(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    axum::extract::Path(token_id): axum::extract::Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let user = match require_csrf(&state, &headers, &form.csrf).await {
+        Ok(user) => user,
+        Err(resp) => return resp,
+    };
+    let _ = state.database.revoke_api_token(user.id, &token_id).await;
+    Redirect::to("/developers").into_response()
+}
+
 pub fn ui_router(state: WebState) -> Router {
     Router::new()
         .route("/auth/login", get(start_google_login))
@@ -504,6 +692,13 @@ pub fn ui_router(state: WebState) -> Router {
         .route("/auth/logout", post(logout))
         .route("/auth/google/authorize", get(start_calendar_oauth))
         .route("/dashboard", get(dashboard))
+        .route("/settings", get(settings_page))
+        .route("/developers", get(developers_page))
+        .route("/developers/tokens/{id}/revoke", post(revoke_token_form))
+        .route("/account/google/pause", post(pause_google))
+        .route("/account/google/resume", post(resume_google))
+        .route("/account/delete", post(delete_account))
+        .route("/sessions/{id}/google/disconnect", post(disconnect_google))
         .route("/sessions", post(create_phenikaa_session))
         .route("/sessions/portal-login", post(start_portal_login))
         .route("/sessions/{id}/sync", post(sync_now))

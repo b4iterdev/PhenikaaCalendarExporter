@@ -28,10 +28,12 @@ fn nav(active: &str) -> String {
         format!(r#"<a class="{class}" href="{href}">{label}</a>"#)
     };
     format!(
-        r#"<header class="site-header"><a class="brand" href="/"><span class="brand-mark">P</span><span>PHENIKAA <b>CALENDAR</b></span></a><nav class="app-nav">{export}{about}{dashboard}</nav></header>"#,
+        r#"<header class="site-header"><a class="brand" href="/"><span class="brand-mark">P</span><span>PHENIKAA <b>CALENDAR</b></span></a><nav class="app-nav">{export}{about}{dashboard}{settings}{developers}</nav></header>"#,
         export = item("/", "home", "Quick export"),
         about = item("/about", "about", "About"),
         dashboard = item("/dashboard", "dashboard", "Dashboard"),
+        settings = item("/settings", "settings", "Settings"),
+        developers = item("/developers", "developers", "Developers"),
     )
 }
 
