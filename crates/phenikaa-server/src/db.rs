@@ -400,6 +400,14 @@ impl Database {
         Ok(user)
     }
 
+    pub async fn find_user_by_id(&self, id: i64) -> Result<Option<User>, DbError> {
+        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(user)
+    }
+
     pub async fn get_google_user_grant(
         &self,
         user_id: i64,
@@ -693,6 +701,148 @@ impl Database {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn delete_session(&self, session_id: &str, owner_id: i64) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM sessions WHERE id = ? AND owner_user_id = ?")
+            .bind(session_id)
+            .bind(owner_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn update_session_range(
+        &self,
+        session_id: &str,
+        owner_id: i64,
+        range_start: Option<&str>,
+        range_end: Option<&str>,
+        sync_interval_hours: Option<f64>,
+        label: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"UPDATE sessions SET
+                range_start = COALESCE(?, range_start),
+                range_end = COALESCE(?, range_end),
+                sync_interval_hours = COALESCE(?, sync_interval_hours),
+                label = COALESCE(?, label),
+                updated_at = ?
+              WHERE id = ? AND owner_user_id = ?"#,
+        )
+        .bind(range_start)
+        .bind(range_end)
+        .bind(sync_interval_hours)
+        .bind(label)
+        .bind(&now)
+        .bind(session_id)
+        .bind(owner_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn create_api_token(
+        &self,
+        id: &str,
+        owner_user_id: i64,
+        token_hash: &str,
+        token_prefix: &str,
+        name: &str,
+        scopes: &str,
+    ) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO api_tokens (id, owner_user_id, token_hash, token_prefix, name, scopes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(owner_user_id)
+        .bind(token_hash)
+        .bind(token_prefix)
+        .bind(name)
+        .bind(scopes)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn api_token_candidates(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, String, i64, String, String)>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, token_hash, owner_user_id, scopes, name FROM api_tokens WHERE token_prefix = ? AND revoked_at IS NULL",
+        )
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push((
+                row.try_get("id")?,
+                row.try_get("token_hash")?,
+                row.try_get("owner_user_id")?,
+                row.try_get("scopes")?,
+                row.try_get("name")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn mark_api_token_used(&self, token_id: &str) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL")
+            .bind(&now)
+            .bind(token_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_api_tokens(&self, owner_user_id: i64) -> Result<Vec<serde_json::Value>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, name, scopes, token_prefix, created_at, last_used_at, revoked_at FROM api_tokens WHERE owner_user_id = ? ORDER BY created_at DESC",
+        )
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let scopes: String = row.try_get("scopes")?;
+            out.push(serde_json::json!({
+                "id": row.try_get::<String, _>("id")?,
+                "name": row.try_get::<String, _>("name")?,
+                "prefix": row.try_get::<String, _>("token_prefix")?,
+                "scopes": scopes.split_whitespace().collect::<Vec<_>>(),
+                "created_at": row.try_get::<String, _>("created_at")?,
+                "last_used_at": row.try_get::<Option<String>, _>("last_used_at")?,
+                "revoked_at": row.try_get::<Option<String>, _>("revoked_at")?,
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn revoke_api_token(&self, owner_user_id: i64, token_id: &str) -> Result<bool, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND owner_user_id = ? AND revoked_at IS NULL",
+        )
+        .bind(&now)
+        .bind(token_id)
+        .bind(owner_user_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() > 0 {
+            return Ok(true);
+        }
+        let existing = sqlx::query("SELECT 1 FROM api_tokens WHERE id = ? AND owner_user_id = ?")
+            .bind(token_id)
+            .bind(owner_user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(existing.is_some())
     }
 }
 

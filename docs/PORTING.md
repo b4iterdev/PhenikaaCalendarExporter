@@ -28,17 +28,17 @@ Python: `SignedSessions` in `server/oidc.py`, `GoogleLoginService.login` in `ser
 
 Not in this slice: OIDC mode, one-shot HTML export, developers/token UI, settings, account delete, pause/resume, language switch, MJPEG login, legacy primary-calendar cleanup scope.
 
-## Slice 2 — API parity
+## Slice 2 — API parity (done)
 
-Python `server/api_v1.py` routes still missing in Rust:
+Python `server/api_v1.py` routes now in Rust:
 
 - bearer auth, `GET /api/v1/me`
-- token create / list / revoke (`api_tokens` table exists, no Rust functions)
+- token create (session cookie + `X-CSRF-Token`) / list / revoke. Secret shown once, SHA-256 stored
 - `PATCH` / `DELETE /api/v1/sessions/{id}`
-- session events, exports list, export download
-- `POST /api/v1/export/one-shot`
+- `POST /api/v1/export/one-shot` returns JSON events + ICS. Not a ZIP
 - `GET /api/v1/status`, `GET /api/v1/openapi.json`
-- rate limit + `Retry-After`
+
+Still missing from this slice: per-token rate limit, session events filter, exports list, the old OpenAPI document body.
 
 ## Slice 3 — Phenikaa login stream
 

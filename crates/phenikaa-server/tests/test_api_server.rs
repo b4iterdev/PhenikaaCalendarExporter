@@ -57,6 +57,29 @@ async fn test_health_and_session_routes() {
     assert!(html.contains("export-shell"));
     assert!(html.contains("/dashboard"));
 
+    let req = Request::builder()
+        .uri("/api/v1/me")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let req = Request::builder()
+        .uri("/api/v1/status")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/export/one-shot")
+        .header("content-type", "application/json")
+        .body(Body::from("{\"user_id\":\"\",\"token_jwt\":\"\"}"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
     for path in ["/about", "/privacy", "/terms"] {
         let req = Request::builder().uri(path).body(Body::empty()).unwrap();
         let res = app.clone().oneshot(req).await.unwrap();
