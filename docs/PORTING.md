@@ -40,9 +40,11 @@ Python `server/api_v1.py` routes now in Rust:
 
 Still missing from this slice: per-token rate limit, session events filter, exports list, the old OpenAPI document body.
 
-## Slice 3 — Phenikaa login stream
+## Slice 3 — Phenikaa login capture (this change)
 
-Python `server/login_broker.py` + `phenikaa_login.py` (Playwright). Live browser, MJPEG `/sessions/{id}/stream`, cookie capture into the session row. No Rust equivalent. Either shell out to the existing script or drop the stream and keep pasted credentials.
+The old MJPEG stream (`server/login_broker.py`, CDP screencast, mouse and keyboard into Playwright) is not restored. That needs a browser inside the request and a long-lived multipart response.
+
+This slice restores `phenikaa_login.py` with `--profile`, `--out`, `--timeout`, `--headless`. The dashboard button `POST /sessions/portal-login` creates the session and runs that script, then stores `userId` and `tokenJWT`. The script opens a real browser window. The cluster image has the script and no Playwright, so the button fails there until Chromium is installed on that host. Paste-the-token still works.
 
 ## Slice 4 — account and settings UI
 

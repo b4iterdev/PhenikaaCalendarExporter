@@ -324,7 +324,7 @@ pub async fn dashboard(State(state): State<WebState>, headers: HeaderMap) -> Res
             )
         }
         None => format!(
-            r#"<section class="setup-card"><h2>New session</h2><p>Paste the Phenikaa user id and token from a signed-in portal page. The live browser login is not ported yet.</p><form method="post" action="/sessions"><input type="hidden" name="csrf" value="{csrf}"><label>Name <input name="label" value="Phenikaa account"></label><label>User ID <input name="user_id" autocomplete="off" required></label><label>Token JWT <input type="password" name="token" autocomplete="off" required></label><button class="button button--primary" type="submit">Save session</button></form></section>"#
+            r#"<section class="setup-card"><h2>New session</h2><p>Paste the Phenikaa user id and token, or start the portal login. The login opens the student portal and stores the captured token. It needs the login script and a browser on this host.</p><form method="post" action="/sessions"><input type="hidden" name="csrf" value="{csrf}"><label>Name <input name="label" value="Phenikaa account"></label><label>User ID <input name="user_id" autocomplete="off"></label><label>Token JWT <input type="password" name="token" autocomplete="off"></label><button class="button button--primary" type="submit">Save session</button></form><form method="post" action="/sessions/portal-login"><input type="hidden" name="csrf" value="{csrf}"><button class="button button--quiet" type="submit">Sign in on the portal</button></form></section>"#
         ),
     };
     let body = format!(
@@ -443,6 +443,60 @@ pub async fn start_calendar_oauth(
     redirect(&url, &[set_cookie(GOOGLE_OAUTH_COOKIE, &transaction, 600)])
 }
 
+#[derive(Deserialize)]
+pub struct PortalLoginForm {
+    csrf: String,
+}
+
+pub async fn start_portal_login(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(form): Form<PortalLoginForm>,
+) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let csrf = claims.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
+    if csrf.is_empty() || csrf != form.csrf {
+        return html_page(StatusCode::FORBIDDEN, "invalid csrf".into());
+    }
+    let sub = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(user) = state.database.find_user(sub).await.ok().flatten() else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    if state.database.get_session_by_owner(user.id).await.ok().flatten().is_some() {
+        return Redirect::to("/dashboard").into_response();
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let (start, end) = crate::config::academic_year_range(None);
+    if let Err(err) = state
+        .database
+        .create_session(&id, user.id, "Phenikaa account", Some(&start.to_string()), Some(&end.to_string()), 24.0)
+        .await
+    {
+        return html_page(StatusCode::CONFLICT, esc(&err.to_string()));
+    }
+    let profile = std::path::PathBuf::from(format!("/data/profiles/{id}"));
+    let _ = std::fs::create_dir_all(&profile);
+    let database = state.database.clone();
+    let vault = state.vault.clone();
+    let session_id = id.clone();
+    tokio::spawn(async move {
+        let result = crate::portal_login::capture_and_store(
+            &database,
+            &vault,
+            &session_id,
+            &profile,
+            std::time::Duration::from_secs(300),
+        )
+        .await;
+        if let Err(err) = result {
+            tracing::warn!(%session_id, "portal login failed: {err}");
+        }
+    });
+    Redirect::to("/dashboard").into_response()
+}
+
 pub fn ui_router(state: WebState) -> Router {
     Router::new()
         .route("/auth/login", get(start_google_login))
@@ -451,6 +505,7 @@ pub fn ui_router(state: WebState) -> Router {
         .route("/auth/google/authorize", get(start_calendar_oauth))
         .route("/dashboard", get(dashboard))
         .route("/sessions", post(create_phenikaa_session))
+        .route("/sessions/portal-login", post(start_portal_login))
         .route("/sessions/{id}/sync", post(sync_now))
         .with_state(state)
 }

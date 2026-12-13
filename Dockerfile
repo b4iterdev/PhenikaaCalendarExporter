@@ -32,7 +32,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=rust-builder /build/target/release/phenikaa-server /usr/local/bin/phenikaa-calendar-server
 COPY --from=rust-builder /build/target/release/phenikaa-cli /usr/local/bin/phenikaa-calendar
 COPY --chown=phenikaa:phenikaa --from=css-builder /build/server/static/styles.css /usr/local/share/phenikaa/static/styles.css
+COPY --chown=phenikaa:phenikaa phenikaa_login.py /usr/local/share/phenikaa/phenikaa_login.py
 ENV PHENIKAA_STATIC_DIR=/usr/local/share/phenikaa/static
+ENV PHENIKAA_LOGIN_SCRIPT=/usr/local/share/phenikaa/phenikaa_login.py
 
 USER phenikaa
 

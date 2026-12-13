@@ -7,6 +7,7 @@ pub mod sync;
 pub mod web;
 
 pub mod pages;
+pub mod portal_login;
 pub mod session;
 pub mod ui;
 
