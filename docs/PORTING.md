@@ -83,6 +83,14 @@ Still unported: OIDC mode (non-Google login), Google Calendar hide/delete/revoke
 
 Still unported: live MJPEG Playwright stream (`server/login_broker.py`), which requires Chromium/Playwright inside the container.
 
+## Slice 8 — live MJPEG portal login stream (this change)
+
+- `phenikaa_login.py --stream-stdio` runs headless Playwright + CDP `Page.startScreencast`, emitting JSON-line JPEG frames to stdout and reading sanitized UI events (`click`, `char`, `special`, `insert`) from stdin.
+- `crates/phenikaa-server/src/portal_login.rs` adds `LoginBroker`, `LoginAttempt`, and `validate_event`.
+- `ui.rs` adds `GET /sessions/{id}/login` (streamed sign-in console), `GET /sessions/{id}/stream` (`multipart/x-mixed-replace; boundary=frame`), `POST /sessions/{id}/event`, and `GET /sessions/{id}/status.json`.
+
+Note: the slim container image (`Dockerfile`) stays lightweight without Chromium; installing `python3` + `playwright` + Chromium in the runtime image enables live streaming on the cluster.
+
 ## Out of this map
 
 Web3 token gate, Celo credits. Different repo.

@@ -129,6 +129,7 @@ pub fn create_app(
         sessions: app_state.sessions.clone(),
         vault,
         http: reqwest::Client::new(),
+        broker: crate::portal_login::LoginBroker::new(),
     };
 
     let static_dir = std::env::var_os("PHENIKAA_STATIC_DIR")

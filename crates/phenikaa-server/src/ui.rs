@@ -30,6 +30,7 @@ pub struct WebState {
     pub sessions: SignedSessions,
     pub vault: TokenVault,
     pub http: reqwest::Client,
+    pub broker: crate::portal_login::LoginBroker,
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -495,12 +496,18 @@ pub async fn dashboard(State(state): State<WebState>, headers: HeaderMap) -> Res
     };
     let session_block = match &session {
         Some(session) => {
+            let sid = esc(&session.id);
             let label = esc(&session.label);
             let status = esc(&session.status);
             let err = esc(session.last_sync_error.as_deref().unwrap_or(""));
             let last = esc(session.last_sync_at.as_deref().unwrap_or("never"));
+            let console_link = if session.status == crate::db::STATUS_PENDING_LOGIN {
+                format!(r#"<p><a class="button button--primary" href="/sessions/{sid}/login">Open sign-in console</a></p>"#)
+            } else {
+                String::new()
+            };
             format!(
-                r#"<article class="session-card"><div class="session-card__head"><h2>{label}</h2><span class="status">{status}</span></div><p>Last sync: {last}</p><p class="session-card__error">{err}</p>{google_block}</article>"#
+                r#"<article class="session-card"><div class="session-card__head"><h2>{label}</h2><span class="status">{status}</span></div><p>Last sync: {last}</p><p class="session-card__error">{err}</p>{console_link}{google_block}</article>"#
             )
         }
         None => format!(
@@ -645,8 +652,8 @@ pub async fn start_portal_login(
     let Some(user) = state.database.find_user(sub).await.ok().flatten() else {
         return Redirect::temporary("/auth/login").into_response();
     };
-    if state.database.get_session_by_owner(user.id).await.ok().flatten().is_some() {
-        return Redirect::to("/dashboard").into_response();
+    if let Some(existing) = state.database.get_session_by_owner(user.id).await.ok().flatten() {
+        return Redirect::to(&format!("/sessions/{}/login", existing.id)).into_response();
     }
     let id = uuid::Uuid::new_v4().to_string();
     let (start, end) = crate::config::academic_year_range(None);
@@ -657,25 +664,203 @@ pub async fn start_portal_login(
     {
         return html_page(StatusCode::CONFLICT, esc(&err.to_string()));
     }
-    let profile = std::path::PathBuf::from(format!("/data/profiles/{id}"));
-    let _ = std::fs::create_dir_all(&profile);
-    let database = state.database.clone();
-    let vault = state.vault.clone();
-    let session_id = id.clone();
+    Redirect::to(&format!("/sessions/{id}/login")).into_response()
+}
+
+pub async fn login_console_page(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let Some((sub, csrf)) = signed_in(&claims) else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let Some(user) = state.database.find_user(sub).await.ok().flatten() else {
+        return Redirect::temporary("/auth/login").into_response();
+    };
+    let Ok(Some(session)) = state.database.get_session_by_id(&session_id).await else {
+        return html_page(StatusCode::NOT_FOUND, "session not found".into());
+    };
+    if session.owner_user_id != user.id {
+        return html_page(StatusCode::NOT_FOUND, "session not found".into());
+    }
+    let profile = state.config.state_dir.join("profiles").join(&session.id);
+    state.broker.start_stream(
+        session.id.clone(),
+        profile,
+        state.database.clone(),
+        state.vault.clone(),
+        state.sync_engine.clone(),
+    );
+    let sid = esc(&session.id);
+    let csrf_json = serde_json::to_string(csrf).unwrap_or_else(|_| "\"\"".into());
+    let lang = crate::web::lang_from_headers(&headers);
+    let body = format!(
+        r#"<main class="signin-shell">
+<section class="signin-console" aria-label="Phenikaa streamed sign-in">
+<div class="signin-console__top"><span><span class="signin-kicker__dot"></span>Secure browser relay</span><span class="signin-console__lock">Private relay</span></div>
+<div class="signin-frame"><img id="frame" src="/sessions/{sid}/stream" tabindex="0" alt="Phenikaa portal"></div>
+<div class="signin-mobile-bar">
+  <input type="text" id="mobile-input" class="signin-mobile-input" placeholder="Type username or password..." autocomplete="off">
+  <button type="button" id="mobile-send" class="signin-mobile-btn signin-mobile-btn--primary">Send</button>
+  <button type="button" id="mobile-tab" class="signin-mobile-btn">Tab</button>
+  <button type="button" id="mobile-enter" class="signin-mobile-btn">Enter</button>
+</div>
+<div class="signin-console__bottom"><span id="status">Waiting for sign-in...</span></div>
+</section>
+</main>
+<script>
+const csrf={csrf_json},img=document.getElementById('frame');
+function send(ev){{fetch('/sessions/{sid}/event',{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':csrf}},body:JSON.stringify(ev)}})}}
+function sendClick(cx,cy){{const r=img.getBoundingClientRect();if(!r.width||!r.height)return;send({{type:'click',x:(cx-r.left)*img.naturalWidth/r.width,y:(cy-r.top)*img.naturalHeight/r.height}});img.focus();}}
+img.onclick=e=>sendClick(e.clientX,e.clientY);
+const mobileInput=document.getElementById('mobile-input');
+const submitMobile=()=>{{if(mobileInput.value){{send({{type:'insert',text:mobileInput.value}});mobileInput.value='';}}}};
+document.getElementById('mobile-send').onclick=submitMobile;
+mobileInput.onkeydown=e=>{{if(e.key==='Enter'){{e.preventDefault();submitMobile();}}}};
+document.getElementById('mobile-tab').onclick=()=>send({{type:'special',key:'Tab'}});
+document.getElementById('mobile-enter').onclick=()=>send({{type:'special',key:'Enter'}});
+document.onkeydown=e=>{{if(document.activeElement===mobileInput)return;if(['Shift','Control','Alt','Meta','CapsLock'].includes(e.key))return;e.preventDefault();send(e.key.length===1?{{type:'char',key:e.key}}:{{type:'special',key:e.key}});}};
+document.onpaste=e=>{{const t=e.clipboardData.getData('text');if(t)send({{type:'insert',text:t}});}};
+setInterval(async()=>{{const r=await fetch('/sessions/{sid}/status.json');if(!r.ok)return;const s=await r.json();document.getElementById('status').textContent=s.status;if(s.status==='active')location='/dashboard';}},1500);
+</script>"#
+    );
+    html_page(StatusCode::OK, pages::layout_lang("Phenikaa sign-in", "dashboard", &body, lang))
+}
+
+pub async fn stream_mjpeg(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return html_page(StatusCode::UNAUTHORIZED, "authentication required".into());
+    };
+    let sub = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(user) = state.database.find_user(sub).await.ok().flatten() else {
+        return html_page(StatusCode::UNAUTHORIZED, "authentication required".into());
+    };
+    let Ok(Some(session)) = state.database.get_session_by_id(&session_id).await else {
+        return html_page(StatusCode::NOT_FOUND, "session not found".into());
+    };
+    if session.owner_user_id != user.id {
+        return html_page(StatusCode::NOT_FOUND, "session not found".into());
+    }
+    let Some(attempt) = state.broker.get_attempt(&session_id) else {
+        return html_page(StatusCode::NOT_FOUND, "no active login".into());
+    };
+    let mut rx = attempt.subscribe_frames();
+    let mut fin = attempt.subscribe_finished();
+
+    let (tx, body_rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
     tokio::spawn(async move {
-        let result = crate::portal_login::capture_and_store(
-            &database,
-            &vault,
-            &session_id,
-            &profile,
-            std::time::Duration::from_secs(300),
-        )
-        .await;
-        if let Err(err) = result {
-            tracing::warn!(%session_id, "portal login failed: {err}");
+        let mut last_seq = 0u64;
+        loop {
+            if *fin.borrow() {
+                break;
+            }
+            let frame = rx.borrow().clone();
+            if let Some((seq, jpeg)) = frame {
+                if seq != last_seq {
+                    last_seq = seq;
+                    let header = format!(
+                        "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                        jpeg.len()
+                    );
+                    let mut chunk = Vec::with_capacity(header.len() + jpeg.len() + 2);
+                    chunk.extend_from_slice(header.as_bytes());
+                    chunk.extend_from_slice(&jpeg);
+                    chunk.extend_from_slice(b"\r\n");
+                    if tx.send(Ok(axum::body::Bytes::from(chunk))).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            tokio::select! {
+                res = rx.changed() => { if res.is_err() { break; } }
+                _ = fin.changed() => { if *fin.borrow() { break; } }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+            }
         }
     });
-    Redirect::to("/dashboard").into_response()
+    let body = axum::body::Body::from_stream(StreamFromChannel(body_rx));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "multipart/x-mixed-replace; boundary=frame")
+        .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, max-age=0")
+        .header("X-Accel-Buffering", "no")
+        .body(body)
+        .unwrap()
+}
+
+struct StreamFromChannel(tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>);
+
+impl futures_util::Stream for StreamFromChannel {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+pub async fn push_stream_event(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return html_page(StatusCode::UNAUTHORIZED, "authentication required".into());
+    };
+    let csrf = claims.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
+    let got_csrf = headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if csrf.is_empty() || csrf != got_csrf {
+        return html_page(StatusCode::FORBIDDEN, "invalid csrf".into());
+    }
+    let Some(attempt) = state.broker.get_attempt(&session_id) else {
+        return html_page(StatusCode::NOT_FOUND, "no active login".into());
+    };
+    if attempt.push_event(&body) {
+        (StatusCode::OK, axum::Json(json!({ "ok": true }))).into_response()
+    } else {
+        html_page(StatusCode::BAD_REQUEST, "invalid event".into())
+    }
+}
+
+pub async fn session_status_json(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(claims) = identity(&state, &headers).await else {
+        return html_page(StatusCode::UNAUTHORIZED, "authentication required".into());
+    };
+    let sub = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(user) = state.database.find_user(sub).await.ok().flatten() else {
+        return html_page(StatusCode::UNAUTHORIZED, "authentication required".into());
+    };
+    let Ok(Some(session)) = state.database.get_session_by_id(&session_id).await else {
+        return html_page(StatusCode::NOT_FOUND, "session not found".into());
+    };
+    if session.owner_user_id != user.id {
+        return html_page(StatusCode::NOT_FOUND, "session not found".into());
+    }
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "id": session.id,
+            "status": session.status,
+            "last_sync_at": session.last_sync_at,
+            "last_sync_status": session.last_sync_status,
+            "token_fingerprint": session.token_fingerprint,
+        })),
+    )
+        .into_response()
 }
 
 fn signed_in<'a>(claims: &'a Map<String, Value>) -> Option<(&'a str, &'a str)> {
@@ -1216,6 +1401,10 @@ pub fn ui_router(state: WebState) -> Router {
         .route("/account/delete", post(delete_account))
         .route("/sessions/{id}/range", post(update_session_range_form))
         .route("/sessions/{id}/google/disconnect", post(disconnect_google))
+        .route("/sessions/{id}/login", get(login_console_page))
+        .route("/sessions/{id}/stream", get(stream_mjpeg))
+        .route("/sessions/{id}/event", post(push_stream_event))
+        .route("/sessions/{id}/status.json", get(session_status_json))
         .route("/sessions", post(create_phenikaa_session))
         .route("/sessions/portal-login", post(start_portal_login))
         .route("/sessions/{id}/sync", post(sync_now))
