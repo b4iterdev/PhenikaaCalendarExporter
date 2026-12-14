@@ -113,6 +113,7 @@ pub fn create_app(
     };
 
     let ui_state = crate::ui::WebState {
+        config: config.clone(),
         database,
         sync_engine,
         google: google_service.clone(),

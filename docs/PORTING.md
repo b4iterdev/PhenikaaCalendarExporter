@@ -75,6 +75,14 @@ Still unported: OIDC mode (non-Google login), saved-HTML file upload in `/export
 
 Still unported: OIDC mode (non-Google login), Google Calendar hide/delete/revoke on account deletion, and live MJPEG Playwright stream.
 
+## Slice 7 — Google Calendar revoke/hide/delete & OIDC login mode (this change)
+
+- `POST /sessions/{id}/google/disconnect` now revokes the Google token at `oauth2.googleapis.com/revoke` before deleting `google_connections`.
+- `POST /account/delete` now supports `calendar_action` (`keep` | `hide` | `delete`) to hide or delete the app-created Google calendar via Google Calendar API, revokes the user's Google grant token, and deletes session export/profile directories. `/settings` shows the `calendar_action` selector.
+- `PHENIKAA_SERVER_AUTH=oidc` mode: `GET /auth/login` fetches OIDC discovery (`/.well-known/openid-configuration`) and redirects with PKCE; `GET /auth/callback` verifies RS256 `id_token` via JWKS, creates/loads user, and sets `phenikaa_session` (`auth_mode: "oidc"`).
+
+Still unported: live MJPEG Playwright stream (`server/login_broker.py`), which requires Chromium/Playwright inside the container.
+
 ## Out of this map
 
 Web3 token gate, Celo credits. Different repo.

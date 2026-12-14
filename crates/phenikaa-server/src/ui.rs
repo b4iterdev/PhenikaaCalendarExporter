@@ -17,9 +17,12 @@ use std::sync::Arc;
 pub const LOGIN_SCOPE: &str = "openid email profile https://www.googleapis.com/auth/calendar.app.created";
 const GOOGLE_CERTS: &str = "https://www.googleapis.com/oauth2/v3/certs";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
+const OIDC_COOKIE: &str = "phenikaa_oidc";
 
 #[derive(Clone)]
 pub struct WebState {
+    pub config: crate::config::ServerConfig,
     pub database: Database,
     pub sync_engine: Arc<SyncEngine>,
     pub google: Option<GoogleCalendarService>,
@@ -73,17 +76,21 @@ fn esc(value: &str) -> String {
 async fn identity(state: &WebState, headers: &HeaderMap) -> Option<Map<String, Value>> {
     let token = cookie_value(headers, APP_COOKIE)?;
     let claims = state.sessions.verify(&token)?;
-    if claims.get("auth_mode").and_then(|v| v.as_str()) != Some("google") {
-        return None;
-    }
+    let mode = claims.get("auth_mode").and_then(|v| v.as_str()).unwrap_or("");
     let sub = claims.get("sub").and_then(|v| v.as_str())?;
     let user = state.database.find_user(sub).await.ok()??;
-    let grant = state.database.get_google_user_grant(user.id).await.ok()??;
-    let google_sub = claims.get("google_sub").and_then(|v| v.as_str())?;
-    if grant.google_sub != google_sub {
-        return None;
+    if mode == "google" {
+        let grant = state.database.get_google_user_grant(user.id).await.ok()??;
+        let google_sub = claims.get("google_sub").and_then(|v| v.as_str())?;
+        if grant.google_sub != google_sub {
+            return None;
+        }
+        return Some(claims);
     }
-    Some(claims)
+    if mode == "oidc" {
+        return Some(claims);
+    }
+    None
 }
 
 fn login_url(config: &GoogleOAuthConfig, state: &str, nonce: &str, challenge: &str) -> String {
@@ -103,6 +110,9 @@ fn login_url(config: &GoogleOAuthConfig, state: &str, nonce: &str, challenge: &s
 }
 
 pub async fn start_google_login(State(state): State<WebState>) -> Response {
+    if state.config.auth_mode != "google" {
+        return start_oidc_login(&state).await;
+    }
     let Some(config) = &state.google_config else {
         return html_page(StatusCode::SERVICE_UNAVAILABLE, "Google login is not configured".into());
     };
@@ -119,6 +129,176 @@ pub async fn start_google_login(State(state): State<WebState>) -> Response {
     redirect(
         &login_url(config, &oauth_state, &nonce, &challenge),
         &[set_cookie(GOOGLE_OAUTH_COOKIE, &transaction, 600)],
+    )
+}
+
+async fn oidc_discovery(http: &reqwest::Client, issuer: &str) -> Result<Value, String> {
+    let issuer = issuer.trim_end_matches('/');
+    let url = format!("{issuer}/.well-known/openid-configuration");
+    let val: Value = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let got_iss = val["issuer"].as_str().unwrap_or("").trim_end_matches('/');
+    if got_iss != issuer {
+        return Err("OIDC discovery issuer did not match configured issuer".into());
+    }
+    Ok(val)
+}
+
+async fn start_oidc_login(state: &WebState) -> Response {
+    if state.config.oidc_issuer.is_empty()
+        || state.config.oidc_client_id.is_empty()
+        || state.config.oidc_redirect_uri.is_empty()
+    {
+        return html_page(StatusCode::SERVICE_UNAVAILABLE, "OIDC login is not configured".into());
+    }
+    let meta = match oidc_discovery(&state.http, &state.config.oidc_issuer).await {
+        Ok(m) => m,
+        Err(e) => return html_page(StatusCode::BAD_GATEWAY, esc(&e)),
+    };
+    let Some(auth_endpoint) = meta["authorization_endpoint"].as_str() else {
+        return html_page(StatusCode::BAD_GATEWAY, "OIDC missing authorization_endpoint".into());
+    };
+    let oauth_state = random_token(24);
+    let nonce = random_token(24);
+    let verifier = random_token(48);
+    let challenge = pkce_challenge(&verifier);
+    let Ok(mut url) = reqwest::Url::parse(auth_endpoint) else {
+        return html_page(StatusCode::BAD_GATEWAY, "invalid OIDC authorization_endpoint".into());
+    };
+    url.query_pairs_mut()
+        .append_pair("client_id", &state.config.oidc_client_id)
+        .append_pair("redirect_uri", &state.config.oidc_redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("scope", "openid profile email")
+        .append_pair("state", &oauth_state)
+        .append_pair("nonce", &nonce)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
+
+    let mut claims = Map::new();
+    claims.insert("purpose".into(), json!("oidc_login"));
+    claims.insert("state".into(), json!(oauth_state));
+    claims.insert("nonce".into(), json!(nonce));
+    claims.insert("verifier".into(), json!(verifier));
+    let transaction = state.sessions.create(&claims, Some(600));
+    redirect(url.as_str(), &[set_cookie(OIDC_COOKIE, &transaction, 600)])
+}
+
+pub async fn finish_oidc_login(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    let Some(tx) = cookie_value(&headers, OIDC_COOKIE).and_then(|c| state.sessions.verify(&c)) else {
+        return html_page(StatusCode::BAD_REQUEST, "invalid OIDC login callback".into());
+    };
+    if tx.get("purpose").and_then(|v| v.as_str()) != Some("oidc_login") {
+        return html_page(StatusCode::BAD_REQUEST, "invalid OIDC login callback".into());
+    }
+    let expected_state = tx.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    if expected_state != query.state.as_deref().unwrap_or("") || query.error.is_some() {
+        return redirect("/", &[clear_cookie(OIDC_COOKIE)]);
+    }
+    let Some(code) = query.code.as_deref() else {
+        return redirect("/", &[clear_cookie(OIDC_COOKIE)]);
+    };
+    let verifier = tx.get("verifier").and_then(|v| v.as_str()).unwrap_or("");
+    let nonce = tx.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+    let meta = match oidc_discovery(&state.http, &state.config.oidc_issuer).await {
+        Ok(m) => m,
+        Err(e) => return html_page(StatusCode::BAD_GATEWAY, esc(&e)),
+    };
+    let token_endpoint = meta["token_endpoint"].as_str().unwrap_or("");
+    let jwks_uri = meta["jwks_uri"].as_str().unwrap_or("");
+    let res = state
+        .http
+        .post(token_endpoint)
+        .basic_auth(&state.config.oidc_client_id, Some(&state.config.oidc_client_secret))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", state.config.oidc_redirect_uri.as_str()),
+            ("client_id", state.config.oidc_client_id.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await;
+    let token: Value = match res {
+        Ok(r) if r.status().is_success() => match r.json().await {
+            Ok(v) => v,
+            Err(e) => return html_page(StatusCode::BAD_GATEWAY, esc(&e.to_string())),
+        },
+        Ok(r) => {
+            let body = r.text().await.unwrap_or_default();
+            return html_page(StatusCode::BAD_GATEWAY, esc(&format!("OIDC token exchange failed: {body}")));
+        }
+        Err(e) => return html_page(StatusCode::BAD_GATEWAY, esc(&e.to_string())),
+    };
+    let id_token = token["id_token"].as_str().unwrap_or("");
+    let header = match decode_header(id_token) {
+        Ok(h) => h,
+        Err(e) => return html_page(StatusCode::BAD_GATEWAY, esc(&e.to_string())),
+    };
+    let Some(kid) = header.kid else {
+        return html_page(StatusCode::BAD_GATEWAY, "OIDC id_token missing kid".into());
+    };
+    let jwks: Value = match state.http.get(jwks_uri).send().await {
+        Ok(r) => r.json().await.unwrap_or(json!({})),
+        Err(e) => return html_page(StatusCode::BAD_GATEWAY, esc(&e.to_string())),
+    };
+    let Some(jwk) = jwks["keys"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|k| k["kid"].as_str() == Some(kid.as_str())))
+    else {
+        return html_page(StatusCode::BAD_GATEWAY, "OIDC signing key not found".into());
+    };
+    let (Some(n), Some(e)) = (jwk["n"].as_str(), jwk["e"].as_str()) else {
+        return html_page(StatusCode::BAD_GATEWAY, "OIDC jwk missing n/e".into());
+    };
+    let Ok(key) = DecodingKey::from_rsa_components(n, e) else {
+        return html_page(StatusCode::BAD_GATEWAY, "OIDC invalid rsa key".into());
+    };
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_audience(&[&state.config.oidc_client_id]);
+    validation.set_issuer(&[state.config.oidc_issuer.trim_end_matches('/')]);
+    let data = match decode::<Map<String, Value>>(id_token, &key, &validation) {
+        Ok(d) => d,
+        Err(e) => return html_page(StatusCode::BAD_GATEWAY, esc(&e.to_string())),
+    };
+    if data.claims.get("nonce").and_then(|v| v.as_str()).unwrap_or("") != nonce {
+        return html_page(StatusCode::BAD_GATEWAY, "OIDC nonce did not match".into());
+    }
+    let subject = data.claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
+    if subject.is_empty() {
+        return html_page(StatusCode::BAD_GATEWAY, "OIDC id_token missing sub".into());
+    }
+    let name = data
+        .claims
+        .get("name")
+        .and_then(|v| v.as_str())
+        .or_else(|| data.claims.get("email").and_then(|v| v.as_str()))
+        .unwrap_or(subject);
+    let Ok(user) = state.database.get_or_create_user(subject, name).await else {
+        return html_page(StatusCode::INTERNAL_SERVER_ERROR, "failed to create user".into());
+    };
+    let mut app_claims = Map::new();
+    app_claims.insert("sub".into(), json!(user.oidc_sub));
+    app_claims.insert("name".into(), json!(user.display_name));
+    app_claims.insert("auth_mode".into(), json!("oidc"));
+    app_claims.insert("csrf".into(), json!(random_token(18)));
+    let app_session = state.sessions.create(&app_claims, None);
+    redirect(
+        "/dashboard",
+        &[
+            set_cookie(APP_COOKIE, &app_session, 8 * 60 * 60),
+            clear_cookie(OIDC_COOKIE),
+        ],
     )
 }
 
@@ -541,7 +721,7 @@ pub async fn settings_page(State(state): State<WebState>, headers: HeaderMap) ->
         None => r#"<section class="settings-card"><h2>Phenikaa session</h2><p>No session connected.</p></section>"#.to_string(),
     };
     let body = format!(
-        r#"<main><section class="page-heading"><h1>Settings</h1></section>{session_block}<section class="settings-card"><h2>Google sync</h2><p>Pause stops scheduled sync. It does not revoke Google access and it does not change the calendar in Google.</p>{sync_form}</section><section class="settings-card"><h2>Delete account</h2><p>Deletes this app account, the Phenikaa session, and the stored Google connection. The Google calendar itself is left in place. Type DELETE to confirm.</p><form method="post" action="/account/delete"><input type="hidden" name="csrf" value="{csrf}"><label>Type DELETE <input name="confirmation" autocomplete="off" required></label><button class="button button--danger" type="submit">Delete account</button></form></section></main>"#
+        r#"<main><section class="page-heading"><h1>Settings</h1></section>{session_block}<section class="settings-card"><h2>Google sync</h2><p>Pause stops scheduled sync. It does not revoke Google access and it does not change the calendar in Google.</p>{sync_form}</section><section class="settings-card"><h2>Delete account</h2><p>Deletes this app account, the Phenikaa session, and revokes the stored Google connection. Type DELETE to confirm.</p><form method="post" action="/account/delete" class="export-form"><input type="hidden" name="csrf" value="{csrf}"><label>Phenikaa Learning Calendar in Google <select name="calendar_action"><option value="keep">Keep calendar and events</option><option value="hide">Hide from calendar list</option><option value="delete">Permanently delete calendar</option></select></label><label>Type DELETE <input name="confirmation" autocomplete="off" required></label><button class="button button--danger" type="submit">Delete account</button></form></section></main>"#
     );
     let lang = crate::web::lang_from_headers(&headers);
     html_page(StatusCode::OK, pages::layout_lang("Settings", "settings", &body, lang))
@@ -614,6 +794,17 @@ pub async fn disconnect_google(
     if session.owner_user_id != user.id {
         return html_page(StatusCode::NOT_FOUND, "session not found".into());
     }
+    if let Ok(Some(conn)) = state.database.get_google_connection(&session_id).await {
+        let tok = state
+            .vault
+            .decrypt(&conn.refresh_token_encrypted)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| state.vault.decrypt(&conn.access_token_encrypted).ok());
+        if let Some(t) = tok {
+            let _ = state.http.post(REVOKE_URL).form(&[("token", t.as_str())]).send().await;
+        }
+    }
     let _ = state.database.delete_google_connection(&session_id).await;
     Redirect::to("/settings").into_response()
 }
@@ -622,6 +813,23 @@ pub async fn disconnect_google(
 pub struct DeleteAccountForm {
     csrf: String,
     confirmation: String,
+    #[serde(default)]
+    calendar_action: String,
+}
+
+async fn remove_account_calendar(state: &WebState, session_id: &str, action: &str) {
+    let Some(gsync) = &state.google else { return; };
+    let Ok(Some(conn)) = state.database.get_google_connection(session_id).await else { return; };
+    let Some(cal_id) = conn.calendar_id.as_deref().filter(|s| !s.is_empty() && *s != "primary") else {
+        return;
+    };
+    let Ok(access_token) = gsync.get_valid_access_token(session_id, &conn).await else { return; };
+    let url = if action == "hide" {
+        format!("https://www.googleapis.com/calendar/v3/users/me/calendarList/{cal_id}")
+    } else {
+        format!("https://www.googleapis.com/calendar/v3/calendars/{cal_id}")
+    };
+    let _ = state.http.delete(&url).bearer_auth(&access_token).send().await;
 }
 
 pub async fn delete_account(
@@ -636,9 +844,32 @@ pub async fn delete_account(
     if form.confirmation != "DELETE" {
         return html_page(StatusCode::BAD_REQUEST, "type DELETE to confirm account deletion".into());
     }
+    let action = if form.calendar_action.is_empty() { "keep" } else { form.calendar_action.as_str() };
+    if !matches!(action, "keep" | "hide" | "delete") {
+        return html_page(StatusCode::BAD_REQUEST, "unknown calendar action".into());
+    }
     if let Ok(Some(session)) = state.database.get_session_by_owner(user.id).await {
+        if action == "hide" || action == "delete" {
+            remove_account_calendar(&state, &session.id, action).await;
+        }
         let _ = state.database.delete_google_connection(&session.id).await;
         let _ = state.database.delete_session(&session.id, user.id).await;
+        let _ = std::fs::remove_dir_all(state.config.exports_dir().join(&session.id));
+        let _ = std::fs::remove_dir_all(state.config.state_dir.join("profiles").join(&session.id));
+    }
+    if let Ok(Some(grant)) = state.database.get_google_user_grant(user.id).await {
+        if let Ok(raw) = state.vault.decrypt(&grant.credentials_encrypted) {
+            if let Ok(creds) = serde_json::from_str::<Value>(&raw) {
+                let enc = if creds["has_refresh"].as_bool() == Some(true) {
+                    creds["refresh_token_encrypted"].as_str()
+                } else {
+                    creds["access_token_encrypted"].as_str()
+                };
+                if let Some(tok) = enc.and_then(|e| state.vault.decrypt(e).ok()) {
+                    let _ = state.http.post(REVOKE_URL).form(&[("token", tok.as_str())]).send().await;
+                }
+            }
+        }
     }
     let _ = state.database.delete_user(user.id).await;
     redirect("/", &[clear_cookie(APP_COOKIE)])
@@ -969,6 +1200,7 @@ pub async fn revoke_token_form(
 pub fn ui_router(state: WebState) -> Router {
     Router::new()
         .route("/auth/login", get(start_google_login))
+        .route("/auth/callback", get(finish_oidc_login))
         .route("/auth/google/callback", get(finish_google_login))
         .route("/auth/logout", post(logout))
         .route("/auth/google/authorize", get(start_calendar_oauth))
