@@ -678,6 +678,7 @@ pub async fn fetch_student_profile(
     let headers = eduone_headers(Some(session))?;
     let client = reqwest::Client::builder()
         .timeout(timeout.unwrap_or(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers)
         .build()?;
 
@@ -740,6 +741,7 @@ pub async fn login_with_credentials(
 
     let client = reqwest::Client::builder()
         .timeout(timeout.unwrap_or(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers)
         .build()?;
 
@@ -833,6 +835,7 @@ pub async fn fetch_calendar(
 
     let client = reqwest::Client::builder()
         .timeout(timeout.unwrap_or(Duration::from_secs(120)))
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers)
         .build()?;
 

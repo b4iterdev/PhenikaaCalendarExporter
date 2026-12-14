@@ -1,4 +1,4 @@
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, FixedOffset, NaiveDate, Utc};
 use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
@@ -11,7 +11,10 @@ pub const DEFAULT_RANGE_START_MONTH: u32 = 8;
 pub const DEFAULT_RANGE_START_DAY: u32 = 1;
 
 pub fn academic_year_range(today: Option<NaiveDate>) -> (NaiveDate, NaiveDate) {
-    let now = today.unwrap_or_else(|| chrono::Local::now().date_naive());
+    let now = today.unwrap_or_else(|| {
+        let ict = FixedOffset::east_opt(7 * 3600).expect("valid +07:00 offset");
+        Utc::now().with_timezone(&ict).date_naive()
+    });
     let mut start = NaiveDate::from_ymd_opt(now.year(), DEFAULT_RANGE_START_MONTH, DEFAULT_RANGE_START_DAY).unwrap();
     if now < start {
         start = NaiveDate::from_ymd_opt(now.year() - 1, DEFAULT_RANGE_START_MONTH, DEFAULT_RANGE_START_DAY).unwrap();
@@ -20,7 +23,7 @@ pub fn academic_year_range(today: Option<NaiveDate>) -> (NaiveDate, NaiveDate) {
     (start, end)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub state_dir: PathBuf,
     pub host: String,
@@ -37,6 +40,37 @@ pub struct ServerConfig {
     pub google_client_secret: String,
     pub google_redirect_uri: String,
     pub trusted_proxies: HashSet<String>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("state_dir", &self.state_dir)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("base_url", &self.base_url)
+            .field("sync_interval_hours", &self.sync_interval_hours)
+            .field(
+                "encryption_key",
+                if self.encryption_key.is_empty() { &"" } else { &"[REDACTED]" },
+            )
+            .field("auth_mode", &self.auth_mode)
+            .field("oidc_issuer", &self.oidc_issuer)
+            .field("oidc_client_id", &self.oidc_client_id)
+            .field(
+                "oidc_client_secret",
+                if self.oidc_client_secret.is_empty() { &"" } else { &"[REDACTED]" },
+            )
+            .field("oidc_redirect_uri", &self.oidc_redirect_uri)
+            .field("google_client_id", &self.google_client_id)
+            .field(
+                "google_client_secret",
+                if self.google_client_secret.is_empty() { &"" } else { &"[REDACTED]" },
+            )
+            .field("google_redirect_uri", &self.google_redirect_uri)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .finish()
+    }
 }
 
 impl Default for ServerConfig {

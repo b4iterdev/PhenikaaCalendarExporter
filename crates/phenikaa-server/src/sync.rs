@@ -2,8 +2,29 @@ use crate::config::{academic_year_range, ServerConfig};
 use crate::crypto::{token_fingerprint, TokenVault};
 use crate::db::{Database, Session};
 use crate::google::GoogleCalendarService;
-use chrono::{DateTime, NaiveDate, Utc};
-use phenikaa_core::{fetch_calendar, write_ics, CalendarEvent, EduOneSession};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+
+pub const DAILY_SYNC_HOUR_ICT: u32 = 5;
+
+/// Returns the most recent 05:00:00 ICT (UTC+7) schedule slot at or before `now_utc`.
+pub fn latest_daily_sync_slot(now_utc: DateTime<Utc>) -> DateTime<Utc> {
+    let ict = FixedOffset::east_opt(7 * 3600).expect("valid +07:00 offset");
+    let now_ict = now_utc.with_timezone(&ict);
+    let today_5am = now_ict
+        .date_naive()
+        .and_hms_opt(DAILY_SYNC_HOUR_ICT, 0, 0)
+        .expect("valid 05:00:00")
+        .and_local_timezone(ict)
+        .single()
+        .expect("unambiguous fixed offset");
+    let slot = if now_ict >= today_5am {
+        today_5am
+    } else {
+        today_5am - chrono::Duration::days(1)
+    };
+    slot.with_timezone(&Utc)
+}
+use phenikaa_core::{fetch_calendar, generate_ics, generate_xlsx_bytes, CalendarEvent, EduOneSession};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -137,21 +158,16 @@ impl SyncEngine {
         };
 
         let now = Utc::now();
+        let latest_slot = latest_daily_sync_slot(now);
         let mut results = Vec::new();
 
         for session in sessions {
             let is_forced = forced.contains(&session.id);
-            let interval_hours = session
-                .sync_interval_hours
-                .unwrap_or(self.config.sync_interval_hours);
 
             let is_due = match &session.last_sync_at {
                 None => true,
                 Some(ts) => match DateTime::parse_from_rfc3339(ts) {
-                    Ok(parsed) => {
-                        now.signed_duration_since(parsed.with_timezone(&Utc))
-                            >= chrono::Duration::seconds((interval_hours * 3600.0) as i64)
-                    }
+                    Ok(parsed) => parsed.with_timezone(&Utc) < latest_slot,
                     Err(_) => true,
                 },
             };
@@ -167,7 +183,7 @@ impl SyncEngine {
 
     pub async fn sync_session(&self, session: &Session) -> SyncResult {
         let started_at = Utc::now().to_rfc3339();
-        let _run_id = match self
+        let run_id = match self
             .database
             .record_sync_run(&crate::db::NewSyncRun {
                 session_id: &session.id,
@@ -196,15 +212,18 @@ impl SyncEngine {
                 let finished_at = Utc::now().to_rfc3339();
                 let _ = self
                     .database
-                    .record_sync_run(&crate::db::NewSyncRun {
-                        session_id: &session.id,
-                        started_at: &started_at,
-                        finished_at: Some(&finished_at),
-                        ok: true,
-                        refreshed_token: refreshed,
-                        events: Some(events.len() as i64),
-                        detail: Some(&detail),
-                    })
+                    .update_sync_run(
+                        run_id,
+                        &finished_at,
+                        true,
+                        refreshed,
+                        Some(events.len() as i64),
+                        Some(&detail),
+                    )
+                    .await;
+                let _ = self
+                    .database
+                    .update_session_sync_result(&session.id, &finished_at, "ok", None, None)
                     .await;
                 SyncResult {
                     ok: true,
@@ -216,17 +235,29 @@ impl SyncEngine {
             Err(e) => {
                 let finished_at = Utc::now().to_rfc3339();
                 let detail = e.to_string();
+                let needs_human = matches!(
+                    e,
+                    SyncError::NeedsHuman(_)
+                        | SyncError::Client(phenikaa_core::ClientError::SessionExpired)
+                );
+                let new_status = if needs_human {
+                    Some(crate::db::STATUS_NEEDS_HUMAN)
+                } else {
+                    None
+                };
                 let _ = self
                     .database
-                    .record_sync_run(&crate::db::NewSyncRun {
-                        session_id: &session.id,
-                        started_at: &started_at,
-                        finished_at: Some(&finished_at),
-                        ok: false,
-                        refreshed_token: false,
-                        events: None,
-                        detail: Some(&detail),
-                    })
+                    .update_sync_run(run_id, &finished_at, false, false, None, Some(&detail))
+                    .await;
+                let _ = self
+                    .database
+                    .update_session_sync_result(
+                        &session.id,
+                        &finished_at,
+                        "error",
+                        Some(&detail),
+                        new_status,
+                    )
                     .await;
                 SyncResult {
                     ok: false,
@@ -287,8 +318,21 @@ impl SyncEngine {
 
         let ics_tmp = session_export_dir.join("calendar.ics.tmp");
         let ics_target = session_export_dir.join("calendar.ics");
-        write_ics(&ics_tmp, &events, "Phenikaa Learning Calendar")?;
+        let ics_content = generate_ics(&events, "Phenikaa Learning Calendar");
+        tokio::fs::write(&ics_tmp, ics_content.as_bytes()).await?;
         tokio::fs::rename(&ics_tmp, &ics_target).await?;
+
+        if !events.is_empty() {
+            let events_for_xlsx = events.clone();
+            if let Ok(Ok(xlsx_bytes)) =
+                tokio::task::spawn_blocking(move || generate_xlsx_bytes(&events_for_xlsx)).await
+            {
+                let xlsx_tmp = session_export_dir.join("calendar.xlsx.tmp");
+                let xlsx_target = session_export_dir.join("calendar.xlsx");
+                tokio::fs::write(&xlsx_tmp, &xlsx_bytes).await?;
+                tokio::fs::rename(&xlsx_tmp, &xlsx_target).await?;
+            }
+        }
 
         let mut detail = format!("saved {} events", events.len());
 

@@ -17,7 +17,7 @@ pub enum XlsxExportError {
     Io(#[from] std::io::Error),
 }
 
-pub fn write_xlsx<P: AsRef<Path>>(path: P, events: &[CalendarEvent]) -> Result<(), XlsxExportError> {
+pub fn build_xlsx_workbook(events: &[CalendarEvent]) -> Result<Workbook, XlsxExportError> {
     let normalized = normalize_events(events.to_vec());
     if normalized.is_empty() {
         return Err(XlsxExportError::EmptyEvents);
@@ -239,6 +239,16 @@ pub fn write_xlsx<P: AsRef<Path>>(path: P, events: &[CalendarEvent]) -> Result<(
     summary.set_column_width(1, 24.0)?;
     summary.set_freeze_panes(1, 0)?;
 
+    Ok(workbook)
+}
+
+pub fn generate_xlsx_bytes(events: &[CalendarEvent]) -> Result<Vec<u8>, XlsxExportError> {
+    let mut workbook = build_xlsx_workbook(events)?;
+    Ok(workbook.save_to_buffer()?)
+}
+
+pub fn write_xlsx<P: AsRef<Path>>(path: P, events: &[CalendarEvent]) -> Result<(), XlsxExportError> {
+    let mut workbook = build_xlsx_workbook(events)?;
     let p = path.as_ref();
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;

@@ -30,11 +30,36 @@ pub enum GoogleError {
     Json(#[from] serde_json::Error),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GoogleOAuthConfig {
     pub client_id: String,
     pub client_secret: String,
     pub redirect_uri: String,
+}
+
+impl std::fmt::Debug for GoogleOAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GoogleOAuthConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                if self.client_secret.is_empty() { &"" } else { &"[REDACTED]" },
+            )
+            .field("redirect_uri", &self.redirect_uri)
+            .finish()
+    }
+}
+
+fn encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -159,13 +184,44 @@ pub struct GoogleCalendarService {
 
 impl GoogleCalendarService {
     pub fn new(config: GoogleOAuthConfig, database: Database, vault: TokenVault) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
         Self {
             config,
             database,
             vault,
-            client: reqwest::Client::new(),
+            client,
             calendars_base_url: CALENDARS_URL.to_string(),
         }
+    }
+
+    pub async fn revoke_and_disconnect(&self, session_id: &str) -> Result<(), GoogleError> {
+        if let Some(conn) = self.database.get_google_connection(session_id).await? {
+            let token_to_revoke = self
+                .vault
+                .decrypt(&conn.refresh_token_encrypted)
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| {
+                    self.vault
+                        .decrypt(&conn.access_token_encrypted)
+                        .ok()
+                        .filter(|t| !t.trim().is_empty())
+                });
+            if let Some(tok) = token_to_revoke {
+                let _ = self
+                    .client
+                    .post(REVOKE_URL)
+                    .form(&[("token", tok.as_str())])
+                    .send()
+                    .await;
+            }
+        }
+        self.database.delete_google_connection(session_id).await?;
+        Ok(())
     }
 
     pub fn with_calendars_url(mut self, url: String) -> Self {
@@ -203,7 +259,15 @@ impl GoogleCalendarService {
         let expires_at = (Utc::now() + Duration::seconds(expires_in)).to_rfc3339();
 
         let access_enc = self.vault.encrypt(access_token);
-        let refresh_enc = self.vault.encrypt(refresh_token);
+        let refresh_enc = if refresh_token.is_empty() {
+            self.database
+                .get_google_connection(session_id)
+                .await?
+                .map(|c| c.refresh_token_encrypted)
+                .unwrap_or_else(|| self.vault.encrypt(""))
+        } else {
+            self.vault.encrypt(refresh_token)
+        };
 
         self.database
             .upsert_google_connection(
@@ -283,7 +347,11 @@ impl GoogleCalendarService {
     ) -> Result<String, GoogleError> {
         if let Some(ref cal_id) = conn.calendar_id {
             if !cal_id.is_empty() && cal_id != "primary" {
-                let check_url = format!("{}/{}", self.calendars_base_url, cal_id);
+                let check_url = format!(
+                    "{}/{}",
+                    self.calendars_base_url,
+                    encode_path_segment(cal_id)
+                );
                 let res = self
                     .client
                     .get(&check_url)
@@ -292,6 +360,13 @@ impl GoogleCalendarService {
                     .await?;
                 if res.status().is_success() {
                     return Ok(cal_id.clone());
+                }
+                if res.status().as_u16() != 404 {
+                    let status = res.status().as_u16();
+                    let body = res.text().await.unwrap_or_default();
+                    return Err(GoogleError::Api(format!(
+                        "calendar check failed (HTTP {status}): {body}"
+                    )));
                 }
             }
         }
@@ -373,12 +448,17 @@ impl GoogleCalendarService {
         let mut created = 0;
         let mut updated = 0;
         let mut deleted = 0;
+        let mut failed = 0;
 
-        let events_url = format!("{}/{}/events", self.calendars_base_url, calendar_id);
+        let events_url = format!(
+            "{}/{}/events",
+            self.calendars_base_url,
+            encode_path_segment(&calendar_id)
+        );
 
         for (key, body) in &desired {
             if let Some(event_id) = links_map.get(key) {
-                let event_url = format!("{events_url}/{event_id}");
+                let event_url = format!("{events_url}/{}", encode_path_segment(event_id));
                 let res = self
                     .client
                     .put(&event_url)
@@ -406,7 +486,11 @@ impl GoogleCalendarService {
                                 .await?;
                             created += 1;
                         }
+                    } else {
+                        failed += 1;
                     }
+                } else {
+                    failed += 1;
                 }
             } else {
                 let post_res = self
@@ -424,25 +508,45 @@ impl GoogleCalendarService {
                             .await?;
                         created += 1;
                     }
+                } else {
+                    failed += 1;
                 }
             }
         }
 
-        // Clean up deletions
+        // Clean up deletions (only remove local link if Google confirmed deletion or 404/410)
         for (key, event_id) in &links_map {
             if !desired.contains_key(key) {
-                let event_url = format!("{events_url}/{event_id}");
-                let _ = self
+                let event_url = format!("{events_url}/{}", encode_path_segment(event_id));
+                let del_res = self
                     .client
                     .delete(&event_url)
                     .bearer_auth(&access_token)
                     .send()
                     .await;
-                self.database
-                    .delete_google_event_link(session_id, key, &calendar_id)
-                    .await?;
-                deleted += 1;
+                let ok_to_unlink = match del_res {
+                    Ok(r) => r.status().is_success() || matches!(r.status().as_u16(), 404 | 410),
+                    Err(_) => false,
+                };
+                if ok_to_unlink {
+                    self.database
+                        .delete_google_event_link(session_id, key, &calendar_id)
+                        .await?;
+                    deleted += 1;
+                } else {
+                    failed += 1;
+                }
             }
+        }
+
+        if failed > 0 {
+            let err_msg = format!(
+                "Google Calendar sync had {failed} failed operation(s) (created {created}, updated {updated}, deleted {deleted})"
+            );
+            self.database
+                .set_google_connection_error(session_id, Some(&err_msg))
+                .await?;
+            return Err(GoogleError::Api(err_msg));
         }
 
         self.database.set_google_connection_error(session_id, None).await?;
