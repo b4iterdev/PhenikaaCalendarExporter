@@ -104,10 +104,12 @@ pub fn create_app(
     vault: crate::crypto::TokenVault,
 ) -> Router {
     let app_state = AppState {
+        config: config.clone(),
         database: database.clone(),
         sync_engine: sync_engine.clone(),
         google_service: google_service.clone(),
         sessions: crate::session::SignedSessions::new(vault_secret(&vault)),
+        rate_limiter: crate::api_v1::RateLimiter::new(60, 60),
     };
 
     let ui_state = crate::ui::WebState {

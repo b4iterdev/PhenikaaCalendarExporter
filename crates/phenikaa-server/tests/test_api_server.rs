@@ -110,6 +110,30 @@ async fn test_health_and_session_routes() {
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
+    let req = Request::builder()
+        .uri("/api/v1/sessions/s1/events")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let req = Request::builder()
+        .uri("/api/v1/sessions/s1/exports")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let req = Request::builder()
+        .uri("/api/v1/openapi.json")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let spec = String::from_utf8(body.to_vec()).unwrap();
+    assert!(spec.contains("/api/v1/sessions/{id}/events"));
+
     for path in ["/about", "/privacy", "/terms"] {
         let req = Request::builder().uri(path).body(Body::empty()).unwrap();
         let res = app.clone().oneshot(req).await.unwrap();

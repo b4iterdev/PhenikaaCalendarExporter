@@ -806,9 +806,11 @@ pub async fn set_language(Query(query): Query<LanguageQuery>) -> Response {
     redirect(target, &[cookie])
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct QuickExportForm {
+    #[serde(default)]
     user_id: String,
+    #[serde(default)]
     token_jwt: String,
     #[serde(default)]
     range_start: String,
@@ -816,12 +818,94 @@ pub struct QuickExportForm {
     range_end: String,
     #[serde(default)]
     format: String,
+    #[serde(default)]
+    html_content: String,
 }
 
-pub async fn quick_export(Form(form): Form<QuickExportForm>) -> Response {
-    if form.user_id.trim().is_empty() || form.token_jwt.trim().is_empty() {
-        return html_page(StatusCode::BAD_REQUEST, "user_id and token_jwt are required".into());
+fn build_zip_bundle(dir: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::Write;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for name in ["calendar.ics", "calendar.xlsx", "calendar.json"] {
+            let p = dir.join(name);
+            if p.is_file() {
+                let data = std::fs::read(&p)?;
+                zip.start_file(name, opts).map_err(std::io::Error::other)?;
+                zip.write_all(&data)?;
+            }
+        }
+        zip.finish().map_err(std::io::Error::other)?;
     }
+    Ok(buf.into_inner())
+}
+
+pub async fn quick_export(req: axum::extract::Request) -> Response {
+    use axum::extract::FromRequest;
+    let ct = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let mut form = QuickExportForm::default();
+    if ct.starts_with("multipart/form-data") {
+        let Ok(mut mp) = axum::extract::Multipart::from_request(req, &()).await else {
+            return html_page(StatusCode::BAD_REQUEST, "invalid multipart form".into());
+        };
+        while let Ok(Some(field)) = mp.next_field().await {
+            let name = field.name().unwrap_or("").to_string();
+            let Ok(bytes) = field.bytes().await else { continue; };
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            match name.as_str() {
+                "user_id" => form.user_id = text,
+                "token_jwt" => form.token_jwt = text,
+                "range_start" => form.range_start = text,
+                "range_end" => form.range_end = text,
+                "format" => form.format = text,
+                "html_file" => {
+                    if !text.trim().is_empty() {
+                        form.html_content = text;
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let Ok(Form(parsed)) = Form::<QuickExportForm>::from_request(req, &()).await else {
+            return html_page(StatusCode::BAD_REQUEST, "invalid export form".into());
+        };
+        form = parsed;
+    }
+
+    let session = if !form.html_content.trim().is_empty() {
+        match phenikaa_core::crypto::parse_bootstrap_html(&form.html_content) {
+            Ok(s) => s,
+            Err(e) => {
+                return html_page(
+                    StatusCode::BAD_REQUEST,
+                    format!("saved HTML does not contain valid Phenikaa session data: {}", esc(&e.to_string())),
+                )
+            }
+        }
+    } else {
+        if form.user_id.trim().is_empty() || form.token_jwt.trim().is_empty() {
+            return html_page(
+                StatusCode::BAD_REQUEST,
+                "provide either saved HTML or user_id and token_jwt".into(),
+            );
+        }
+        phenikaa_core::crypto::BootstrapSession {
+            user_id: form.user_id.trim().to_string(),
+            token_jwt: form.token_jwt.trim().to_string(),
+            root_path: None,
+            extra: std::collections::HashMap::new(),
+        }
+    };
+
     let (default_start, default_end) = crate::config::academic_year_range(None);
     let start = chrono::NaiveDate::parse_from_str(form.range_start.trim(), "%Y-%m-%d").unwrap_or(default_start);
     let end = chrono::NaiveDate::parse_from_str(form.range_end.trim(), "%Y-%m-%d").unwrap_or(default_end);
@@ -831,30 +915,30 @@ pub async fn quick_export(Form(form): Form<QuickExportForm>) -> Response {
     let ext = match form.format.as_str() {
         "json" => "json",
         "xlsx" => "xlsx",
+        "zip" => "zip",
         _ => "ics",
-    };
-    let session = phenikaa_core::crypto::BootstrapSession {
-        user_id: form.user_id.trim().to_string(),
-        token_jwt: form.token_jwt.trim().to_string(),
-        root_path: None,
-        extra: std::collections::HashMap::new(),
     };
     let dir = std::env::temp_dir().join(format!("phenikaa-webexport-{}", uuid::Uuid::new_v4()));
     let res = phenikaa_core::client::export_calendar_files(&session, start, end, &dir, "calendar", "Phenikaa", None).await;
     let response = match res {
         Ok(_) => {
-            let file_path = dir.join(format!("calendar.{ext}"));
-            match std::fs::read(&file_path) {
+            let bytes_res = if ext == "zip" {
+                build_zip_bundle(&dir)
+            } else {
+                std::fs::read(dir.join(format!("calendar.{ext}")))
+            };
+            match bytes_res {
                 Ok(bytes) => {
-                    let mime = match ext {
-                        "json" => "application/json; charset=utf-8",
-                        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        _ => "text/calendar; charset=utf-8",
+                    let (mime, fname) = match ext {
+                        "zip" => ("application/zip", "phenikaa-calendar.zip"),
+                        "json" => ("application/json; charset=utf-8", "calendar.json"),
+                        "xlsx" => ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "calendar.xlsx"),
+                        _ => ("text/calendar; charset=utf-8", "calendar.ics"),
                     };
                     Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, mime)
-                        .header(header::CONTENT_DISPOSITION, format!(r#"attachment; filename="calendar.{ext}""#))
+                        .header(header::CONTENT_DISPOSITION, format!(r#"attachment; filename="{fname}""#))
                         .header(header::CACHE_CONTROL, "no-store")
                         .body(axum::body::Body::from(bytes))
                         .unwrap()

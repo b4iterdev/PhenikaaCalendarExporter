@@ -67,6 +67,14 @@ Not in this slice: `/language`, the old bilingual copy, and removing or hiding t
 
 Still unported: OIDC mode (non-Google login), saved-HTML file upload in `/export`, ZIP bundle response, per-token rate limit, full OpenAPI spec, Google Calendar hide/delete/revoke on account deletion, and live MJPEG Playwright stream.
 
+## Slice 6 — HTML upload + ZIP bundle, session events/exports API, rate limiting (this change)
+
+- `POST /export` now accepts `multipart/form-data` with optional `html_file` upload (parsed via `phenikaa_core::crypto::parse_bootstrap_html`) and `format=zip` bundling `.ics`, `.xlsx`, `.json` into `phenikaa-calendar.zip`.
+- `GET /api/v1/sessions/{id}/events` (`events:read`, optional `start`, `end`, `kind=class|exam`), `GET /api/v1/sessions/{id}/exports` (`sessions:read`), and `GET /api/v1/sessions/{id}/exports/{filename}` (`sessions:read`, generates `.xlsx` on demand).
+- Per-token sliding-window rate limiter (`RateLimiter`, 60 req/min) returning `429 Too Many Requests` with `Retry-After`.
+
+Still unported: OIDC mode (non-Google login), Google Calendar hide/delete/revoke on account deletion, and live MJPEG Playwright stream.
+
 ## Out of this map
 
 Web3 token gate, Celo credits. Different repo.

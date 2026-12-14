@@ -79,11 +79,12 @@ pub fn home_page_lang(lang: &str) -> String {
 </div>
 <section class="setup-card" aria-label="Xuất nhanh">
 <h2>Xuất nhanh</h2>
-<form method="post" action="/export" class="export-form">
-<label>User ID <input name="user_id" autocomplete="off" required></label>
-<label>Token JWT <input type="password" name="token_jwt" autocomplete="off" required></label>
+<form method="post" action="/export" enctype="multipart/form-data" class="export-form">
+<label>Tệp HTML index.aspx (tùy chọn) <input type="file" name="html_file" accept=".html,.htm,text/html"></label>
+<label>User ID <input name="user_id" autocomplete="off"></label>
+<label>Token JWT <input type="password" name="token_jwt" autocomplete="off"></label>
 <div class="date-row"><label>Từ ngày <input required type="date" name="range_start" value="{start}"></label><label>Đến ngày <input required type="date" name="range_end" value="{end}"></label></div>
-<label>Định dạng <select name="format"><option value="ics">.ics (Lịch)</option><option value="xlsx">.xlsx (Excel)</option><option value="json">.json (JSON)</option></select></label>
+<label>Định dạng <select name="format"><option value="zip">.zip (ICS + XLSX + JSON)</option><option value="ics">.ics (Lịch)</option><option value="xlsx">.xlsx (Excel)</option><option value="json">.json (JSON)</option></select></label>
 <button class="button button--primary" type="submit">Tải xuống</button>
 </form>
 </section>
@@ -111,11 +112,12 @@ pub fn home_page_lang(lang: &str) -> String {
 </div>
 <section class="setup-card" aria-label="Quick export">
 <h2>Quick export</h2>
-<form method="post" action="/export" class="export-form">
-<label>User ID <input name="user_id" autocomplete="off" required></label>
-<label>Token JWT <input type="password" name="token_jwt" autocomplete="off" required></label>
+<form method="post" action="/export" enctype="multipart/form-data" class="export-form">
+<label>Saved index.aspx HTML (optional) <input type="file" name="html_file" accept=".html,.htm,text/html"></label>
+<label>User ID <input name="user_id" autocomplete="off"></label>
+<label>Token JWT <input type="password" name="token_jwt" autocomplete="off"></label>
 <div class="date-row"><label>From <input required type="date" name="range_start" value="{start}"></label><label>To <input required type="date" name="range_end" value="{end}"></label></div>
-<label>Format <select name="format"><option value="ics">.ics (Calendar)</option><option value="xlsx">.xlsx (Excel)</option><option value="json">.json (JSON)</option></select></label>
+<label>Format <select name="format"><option value="zip">.zip (ICS + XLSX + JSON)</option><option value="ics">.ics (Calendar)</option><option value="xlsx">.xlsx (Excel)</option><option value="json">.json (JSON)</option></select></label>
 <button class="button button--primary" type="submit">Download</button>
 </form>
 </section>

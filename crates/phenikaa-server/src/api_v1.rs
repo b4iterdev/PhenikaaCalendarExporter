@@ -1,21 +1,65 @@
+use crate::config::ServerConfig;
 use crate::db::Database;
 use crate::sync::SyncEngine;
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
-    routing::{delete, get, patch, post},
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+pub struct RateLimiter {
+    limit: usize,
+    window: Duration,
+    buckets: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+}
+
+impl RateLimiter {
+    pub fn new(limit: usize, window_secs: u64) -> Self {
+        Self {
+            limit,
+            window: Duration::from_secs(window_secs),
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn check(&self, key: &str) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut map = self.buckets.lock().unwrap();
+        let q = map.entry(key.to_string()).or_default();
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= self.window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= self.limit {
+            let wait = q
+                .front()
+                .map(|&f| self.window.saturating_sub(now.duration_since(f)).as_secs().max(1))
+                .unwrap_or(1);
+            return Err(wait);
+        }
+        q.push_back(now);
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
+    pub config: ServerConfig,
     pub database: Database,
     pub sync_engine: Arc<SyncEngine>,
     pub google_service: Option<crate::google::GoogleCalendarService>,
     pub sessions: crate::session::SignedSessions,
+    pub rate_limiter: RateLimiter,
 }
 
 #[derive(Serialize)]
@@ -301,18 +345,31 @@ pub async fn authenticate_bearer(state: &AppState, headers: &axum::http::HeaderM
 
 pub async fn require_bearer(
     state: &AppState,
-    headers: &axum::http::HeaderMap,
+    headers: &HeaderMap,
     scope: &str,
-) -> Result<Bearer, (StatusCode, Json<ApiResponse<()>>)> {
+) -> Result<Bearer, axum::response::Response> {
     let Some(bearer) = authenticate_bearer(state, headers).await else {
-        return Err(err_resp(StatusCode::UNAUTHORIZED, "invalid_auth", "A valid Bearer API token is required."));
+        return Err(err_resp(StatusCode::UNAUTHORIZED, "invalid_auth", "A valid Bearer API token is required.").into_response());
     };
+    if let Err(retry_after) = state.rate_limiter.check(&bearer.token_id) {
+        let mut resp = err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Rate limit exceeded. Retry later.",
+        )
+        .into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return Err(resp);
+    }
     if !bearer.scopes.iter().any(|s| s == scope) {
         return Err(err_resp(
             StatusCode::FORBIDDEN,
             "insufficient_scope",
             &format!("The token requires the {scope} scope."),
-        ));
+        )
+        .into_response());
     }
     Ok(bearer)
 }
@@ -575,6 +632,152 @@ pub async fn status_handler() -> impl IntoResponse {
     }))
 }
 
+#[derive(Deserialize)]
+pub struct EventsQuery {
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    end: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+pub async fn session_events_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<EventsQuery>,
+) -> impl IntoResponse {
+    let bearer = match require_bearer(&state, &headers, "events:read").await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(session) = state.database.get_session_by_id(&id).await.ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response();
+    };
+    if session.owner_user_id != bearer.owner_user_id {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response();
+    }
+    let json_path = state.config.exports_dir().join(&id).join("calendar.json");
+    if !json_path.is_file() {
+        return ok_resp(serde_json::json!({ "events": [], "count": 0 })).into_response();
+    }
+    let Ok(raw) = tokio::fs::read_to_string(&json_path).await else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "read_error", "failed to read events").into_response();
+    };
+    let events: Vec<phenikaa_core::models::CalendarEvent> = serde_json::from_str(&raw).unwrap_or_default();
+    let start_d = query.start.as_deref().and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    let end_d = query.end.as_deref().and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    let filtered: Vec<_> = events
+        .into_iter()
+        .filter(|ev| {
+            if let Some(kind) = query.kind.as_deref() {
+                if kind == "exam" && !ev.is_exam() {
+                    return false;
+                }
+                if kind == "class" && ev.is_exam() {
+                    return false;
+                }
+            }
+            if start_d.is_some() || end_d.is_some() {
+                let Some(d) = ev.parse_date() else { return false; };
+                if let Some(s) = start_d {
+                    if d < s { return false; }
+                }
+                if let Some(e) = end_d {
+                    if d > e { return false; }
+                }
+            }
+            true
+        })
+        .collect();
+    let count = filtered.len();
+    ok_resp(serde_json::json!({ "events": filtered, "count": count })).into_response()
+}
+
+pub async fn list_exports_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let bearer = match require_bearer(&state, &headers, "sessions:read").await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(session) = state.database.get_session_by_id(&id).await.ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response();
+    };
+    if session.owner_user_id != bearer.owner_user_id {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response();
+    }
+    let dir = state.config.exports_dir().join(&id);
+    let mut files = Vec::new();
+    for name in ["calendar.ics", "calendar.json", "calendar.xlsx"] {
+        let p = dir.join(name);
+        if let Ok(meta) = tokio::fs::metadata(&p).await {
+            if meta.is_file() {
+                files.push(serde_json::json!({
+                    "name": name,
+                    "size": meta.len(),
+                    "url": format!("/api/v1/sessions/{id}/exports/{name}"),
+                }));
+            }
+        }
+    }
+    ok_resp(serde_json::json!({ "exports": files })).into_response()
+}
+
+pub async fn download_session_export_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, filename)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let bearer = match require_bearer(&state, &headers, "sessions:read").await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(session) = state.database.get_session_by_id(&id).await.ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response();
+    };
+    if session.owner_user_id != bearer.owner_user_id {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response();
+    }
+    let allowed = ["calendar.ics", "calendar.json", "calendar.xlsx"];
+    if !allowed.contains(&filename.as_str()) {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "export not found").into_response();
+    }
+    let dir = state.config.exports_dir().join(&id);
+    let file_path = dir.join(&filename);
+    if filename == "calendar.xlsx" && !file_path.is_file() {
+        let json_path = dir.join("calendar.json");
+        if json_path.is_file() {
+            if let Ok(raw) = tokio::fs::read_to_string(&json_path).await {
+                if let Ok(events) = serde_json::from_str::<Vec<phenikaa_core::models::CalendarEvent>>(&raw) {
+                    let _ = phenikaa_core::xlsx::write_xlsx(&file_path, &events);
+                }
+            }
+        }
+    }
+    match tokio::fs::read(&file_path).await {
+        Ok(bytes) => {
+            let mime = if filename.ends_with(".ics") {
+                "text/calendar; charset=utf-8"
+            } else if filename.ends_with(".json") {
+                "application/json"
+            } else {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            };
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::CONTENT_DISPOSITION, format!(r#"attachment; filename="{filename}""#))
+                .body(axum::body::Body::from(bytes))
+                .unwrap()
+        }
+        Err(_) => err_resp(StatusCode::NOT_FOUND, "not_found", "export file not found").into_response(),
+    }
+}
+
 pub async fn openapi_handler() -> impl IntoResponse {
     ok_resp(serde_json::json!({
         "openapi": "3.0.3",
@@ -584,8 +787,14 @@ pub async fn openapi_handler() -> impl IntoResponse {
             "/api/v1/status": {"get": {"summary": "Status"}},
             "/api/v1/me": {"get": {"summary": "Token profile", "security": [{"bearer": ["me:read"]}]}},
             "/api/v1/tokens": {"get": {"summary": "List tokens"}, "post": {"summary": "Create token (session cookie)"}},
+            "/api/v1/tokens/{id}/revoke": {"post": {"summary": "Revoke token"}},
             "/api/v1/sessions": {"get": {"summary": "List sessions"}, "post": {"summary": "Create session"}},
             "/api/v1/sessions/{id}": {"get": {"summary": "Get session"}, "patch": {"summary": "Update session"}, "delete": {"summary": "Delete session"}},
+            "/api/v1/sessions/{id}/events": {"get": {"summary": "Filter session events"}},
+            "/api/v1/sessions/{id}/exports": {"get": {"summary": "List session exports"}},
+            "/api/v1/sessions/{id}/exports/{filename}": {"get": {"summary": "Download session export"}},
+            "/api/v1/sessions/{id}/sync": {"post": {"summary": "Trigger sync"}},
+            "/api/v1/sessions/{id}/sync_runs": {"get": {"summary": "List sync runs"}},
             "/api/v1/export/one-shot": {"post": {"summary": "One-shot export"}}
         }
     }))
@@ -606,6 +815,9 @@ pub fn api_router(state: AppState) -> Router {
                 .patch(patch_session_handler)
                 .delete(delete_session_handler),
         )
+        .route("/sessions/{id}/events", get(session_events_handler))
+        .route("/sessions/{id}/exports", get(list_exports_handler))
+        .route("/sessions/{id}/exports/{filename}", get(download_session_export_handler))
         .route("/sessions/{id}/sync", post(trigger_sync_handler))
         .route("/sessions/{id}/sync_runs", get(get_sync_runs_handler))
         .route("/export/one-shot", post(one_shot_handler))
