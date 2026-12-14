@@ -15,4 +15,4 @@ pub use crypto::{
 };
 pub use ics::{generate_ics, write_ics};
 pub use models::{clean_html_breaks, normalize_events, CalendarEvent, ExportSummary};
-pub use xlsx::write_xlsx;
+pub use xlsx::{generate_xlsx_bytes, write_xlsx};

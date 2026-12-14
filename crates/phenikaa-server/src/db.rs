@@ -1,7 +1,11 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::{sqlite::SqlitePoolOptions, sqlite::SqliteRow, FromRow, Pool, Row, Sqlite};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
+    FromRow, Pool, Row, Sqlite,
+};
 use std::path::Path;
+use std::time::Duration;
 use thiserror::Error;
 
 pub const STATUS_PENDING_LOGIN: &str = "pending_login";
@@ -91,6 +95,12 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_api_tokens_owner_created_at
     ON api_tokens(owner_user_id, created_at);
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    owner_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL
+);
 "#;
 
 #[derive(Error, Debug)]
@@ -131,6 +141,7 @@ pub struct Session {
     pub label: String,
     pub status: String,
     pub phenikaa_user_id: Option<String>,
+    #[serde(skip_serializing)]
     pub token_encrypted: Option<String>,
     pub token_fingerprint: Option<String>,
     pub range_start: Option<String>,
@@ -195,7 +206,9 @@ impl<'r> FromRow<'r, SqliteRow> for SyncRun {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GoogleConnection {
     pub session_id: String,
+    #[serde(skip_serializing)]
     pub access_token_encrypted: String,
+    #[serde(skip_serializing)]
     pub refresh_token_encrypted: String,
     pub token_type: String,
     pub scope: String,
@@ -250,6 +263,7 @@ impl<'r> FromRow<'r, SqliteRow> for GoogleEventLink {
 pub struct ApiToken {
     pub id: String,
     pub owner_user_id: i64,
+    #[serde(skip_serializing)]
     pub token_hash: String,
     pub token_prefix: String,
     pub name: String,
@@ -297,14 +311,15 @@ impl Database {
         if let Some(parent) = p.parent() {
             tokio::fs::create_dir_all(parent).await.ok();
         }
-        let url = format!("sqlite://{}?mode=rwc", p.display());
+        let opts = SqliteConnectOptions::new()
+            .filename(p)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
-            .connect(&url)
-            .await?;
-
-        sqlx::query("PRAGMA foreign_keys = ON;")
-            .execute(&pool)
+            .connect_with(opts)
             .await?;
 
         for stmt in SCHEMA.split(';') {
@@ -326,18 +341,9 @@ impl Database {
         oidc_sub: &str,
         display_name: &str,
     ) -> Result<User, DbError> {
-        let existing = sqlx::query_as::<_, User>("SELECT * FROM users WHERE oidc_sub = ?")
-            .bind(oidc_sub)
-            .fetch_optional(&self.pool)
-            .await?;
-
-        if let Some(user) = existing {
-            return Ok(user);
-        }
-
         let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            "INSERT INTO users (oidc_sub, display_name, created_at) VALUES (?, ?, ?)",
+        sqlx::query(
+            "INSERT OR IGNORE INTO users (oidc_sub, display_name, created_at) VALUES (?, ?, ?)",
         )
         .bind(oidc_sub)
         .bind(display_name)
@@ -345,12 +351,12 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        Ok(User {
-            id: res.last_insert_rowid(),
-            oidc_sub: oidc_sub.to_string(),
-            display_name: display_name.to_string(),
-            created_at: now,
-        })
+        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE oidc_sub = ?")
+            .bind(oidc_sub)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(DbError::UserNotFound)?;
+        Ok(user)
     }
 
     pub async fn get_session_by_id(&self, id: &str) -> Result<Option<Session>, DbError> {
@@ -444,6 +450,98 @@ impl Database {
         Ok(rows)
     }
 
+    pub async fn list_all_sessions(&self) -> Result<Vec<Session>, DbError> {
+        let rows = sqlx::query_as::<_, Session>(
+            "SELECT * FROM sessions ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_sessions_by_owner(&self, owner_user_id: i64) -> Result<Vec<Session>, DbError> {
+        let rows = sqlx::query_as::<_, Session>(
+            "SELECT * FROM sessions WHERE owner_user_id = ? ORDER BY created_at DESC",
+        )
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn update_session_sync_result(
+        &self,
+        session_id: &str,
+        last_sync_at: &str,
+        last_sync_status: &str,
+        last_sync_error: Option<&str>,
+        new_status: Option<&str>,
+    ) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        if let Some(status) = new_status {
+            sqlx::query(
+                r#"UPDATE sessions SET
+                    last_sync_at = ?,
+                    last_sync_status = ?,
+                    last_sync_error = ?,
+                    status = ?,
+                    updated_at = ?
+                WHERE id = ?"#,
+            )
+            .bind(last_sync_at)
+            .bind(last_sync_status)
+            .bind(last_sync_error)
+            .bind(status)
+            .bind(&now)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query(
+                r#"UPDATE sessions SET
+                    last_sync_at = ?,
+                    last_sync_status = ?,
+                    last_sync_error = ?,
+                    updated_at = ?
+                WHERE id = ?"#,
+            )
+            .bind(last_sync_at)
+            .bind(last_sync_status)
+            .bind(last_sync_error)
+            .bind(&now)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn update_session_settings(
+        &self,
+        session_id: &str,
+        range_start: Option<&str>,
+        range_end: Option<&str>,
+        sync_interval_hours: f64,
+    ) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"UPDATE sessions SET
+                range_start = ?,
+                range_end = ?,
+                sync_interval_hours = ?,
+                updated_at = ?
+            WHERE id = ?"#,
+        )
+        .bind(range_start)
+        .bind(range_end)
+        .bind(sync_interval_hours)
+        .bind(&now)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn record_sync_run(
         &self,
         run: &NewSyncRun<'_>,
@@ -463,6 +561,35 @@ impl Database {
         .execute(&self.pool)
         .await?;
         Ok(res.last_insert_rowid())
+    }
+
+    pub async fn update_sync_run(
+        &self,
+        run_id: i64,
+        finished_at: &str,
+        ok: bool,
+        refreshed_token: bool,
+        events: Option<i64>,
+        detail: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"UPDATE sync_runs SET
+                finished_at = ?,
+                ok = ?,
+                refreshed_token = ?,
+                events = ?,
+                detail = ?
+            WHERE id = ?"#,
+        )
+        .bind(finished_at)
+        .bind(if ok { 1 } else { 0 })
+        .bind(if refreshed_token { 1 } else { 0 })
+        .bind(events)
+        .bind(detail)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn get_sync_runs(&self, session_id: &str, limit: i64) -> Result<Vec<SyncRun>, DbError> {
@@ -624,6 +751,173 @@ impl Database {
         .await?;
         Ok(())
     }
+
+    pub async fn delete_session(&self, id: &str) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_user(&self, user_id: i64) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn create_api_token(
+        &self,
+        id: &str,
+        owner_user_id: i64,
+        token_hash: &str,
+        token_prefix: &str,
+        name: &str,
+        scopes: &str,
+    ) -> Result<ApiToken, DbError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"INSERT INTO api_tokens (
+                id, owner_user_id, token_hash, token_prefix, name, scopes, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind(id)
+        .bind(owner_user_id)
+        .bind(token_hash)
+        .bind(token_prefix)
+        .bind(name)
+        .bind(scopes)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(ApiToken {
+            id: id.to_string(),
+            owner_user_id,
+            token_hash: token_hash.to_string(),
+            token_prefix: token_prefix.to_string(),
+            name: name.to_string(),
+            scopes: scopes.to_string(),
+            created_at: now,
+            last_used_at: None,
+            revoked_at: None,
+        })
+    }
+
+    pub async fn list_api_tokens(&self, owner_user_id: i64) -> Result<Vec<ApiToken>, DbError> {
+        let rows = sqlx::query_as::<_, ApiToken>(
+            "SELECT * FROM api_tokens WHERE owner_user_id = ? ORDER BY created_at DESC",
+        )
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_active_api_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<ApiToken>, DbError> {
+        let tok = sqlx::query_as::<_, ApiToken>(
+            "SELECT * FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(tok)
+    }
+
+    pub async fn touch_api_token_last_used(&self, id: &str) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE api_tokens SET last_used_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn revoke_api_token(&self, id: &str) -> Result<bool, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn revoke_api_token_for_owner(
+        &self,
+        id: &str,
+        owner_user_id: i64,
+    ) -> Result<bool, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND owner_user_id = ? AND revoked_at IS NULL",
+        )
+        .bind(&now)
+        .bind(id)
+        .bind(owner_user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn create_oauth_state(
+        &self,
+        state: &str,
+        session_id: &str,
+        owner_user_id: i64,
+        expires_at: &str,
+    ) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        let _ = sqlx::query("DELETE FROM oauth_states WHERE expires_at <= ?")
+            .bind(&now)
+            .execute(&self.pool)
+            .await;
+
+        sqlx::query(
+            "INSERT INTO oauth_states (state, session_id, owner_user_id, expires_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(state)
+        .bind(session_id)
+        .bind(owner_user_id)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn consume_oauth_state(&self, state: &str) -> Result<Option<(String, i64)>, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let row = sqlx::query(
+            "SELECT session_id, owner_user_id, expires_at FROM oauth_states WHERE state = ?",
+        )
+        .bind(state)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        sqlx::query("DELETE FROM oauth_states WHERE state = ?")
+            .bind(state)
+            .execute(&self.pool)
+            .await?;
+
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let expires_at: String = r.try_get("expires_at")?;
+        if expires_at <= now {
+            return Ok(None);
+        }
+        let session_id: String = r.try_get("session_id")?;
+        let owner_user_id: i64 = r.try_get("owner_user_id")?;
+        Ok(Some((session_id, owner_user_id)))
+    }
 }
 
 #[cfg(test)]
@@ -666,5 +960,60 @@ mod tests {
         let runs = db.get_sync_runs("sess-1", 10).await.unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].events, Some(15));
+    }
+
+    #[tokio::test]
+    async fn test_api_token_lifecycle() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::connect(temp.path().join("tokens.db")).await.unwrap();
+        let user = db.get_or_create_user("sub-tok", "Token User").await.unwrap();
+
+        let created = db
+            .create_api_token("tok-1", user.id, "hash-abc", "phk_12345678", "CLI", "me:read,sessions:read")
+            .await
+            .unwrap();
+        assert_eq!(created.id, "tok-1");
+        assert_eq!(created.name, "CLI");
+        assert!(created.revoked_at.is_none());
+
+        let list = db.list_api_tokens(user.id).await.unwrap();
+        assert_eq!(list.len(), 1);
+
+        let found = db.get_active_api_token_by_hash("hash-abc").await.unwrap().unwrap();
+        assert_eq!(found.id, "tok-1");
+
+        db.touch_api_token_last_used("tok-1").await.unwrap();
+        let touched = db.get_active_api_token_by_hash("hash-abc").await.unwrap().unwrap();
+        assert!(touched.last_used_at.is_some());
+
+        assert!(db.revoke_api_token("tok-1").await.unwrap());
+        assert!(!db.revoke_api_token("tok-1").await.unwrap());
+        assert!(db.get_active_api_token_by_hash("hash-abc").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_delete_session_cascades() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::connect(temp.path().join("del.db")).await.unwrap();
+        let user = db.get_or_create_user("sub-del", "Del User").await.unwrap();
+        db.create_session("sess-del", user.id, "Temp", None, None, 24.0)
+            .await
+            .unwrap();
+        db.record_sync_run(&NewSyncRun {
+            session_id: "sess-del",
+            started_at: "2026-08-01T00:00:00Z",
+            finished_at: None,
+            ok: true,
+            refreshed_token: false,
+            events: Some(3),
+            detail: None,
+        })
+        .await
+        .unwrap();
+
+        assert!(db.delete_session("sess-del").await.unwrap());
+        assert!(!db.delete_session("sess-del").await.unwrap());
+        assert!(db.get_session_by_id("sess-del").await.unwrap().is_none());
+        assert!(db.get_sync_runs("sess-del", 10).await.unwrap().is_empty());
     }
 }

@@ -1,20 +1,33 @@
+use crate::config::ServerConfig;
 use crate::crypto::token_fingerprint;
-use crate::db::Database;
+use crate::db::{ApiToken, Database};
 use crate::sync::{encode_eduone_credentials, SyncEngine};
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
-    response::IntoResponse,
-    routing::{get, post},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
     Json, Router,
 };
-use chrono::NaiveDate;
+use chrono::{Duration, NaiveDate, Utc};
 use phenikaa_core::{fetch_calendar, login_with_credentials, EduOneSession};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
+
+pub const ALLOWED_SCOPES: &[&str] = &[
+    "me:read",
+    "sessions:read",
+    "sessions:write",
+    "events:read",
+    "sync:write",
+    "tokens:read",
+    "tokens:write",
+];
 
 #[derive(Clone)]
 pub struct AppState {
+    pub config: ServerConfig,
     pub database: Database,
     pub sync_engine: Arc<SyncEngine>,
     pub google_service: Option<crate::google::GoogleCalendarService>,
@@ -63,7 +76,8 @@ pub fn err_resp(status: StatusCode, code: &str, msg: &str) -> (StatusCode, Json<
 #[derive(Deserialize)]
 pub struct CreateSessionRequest {
     pub id: String,
-    pub owner_id: i64,
+    #[serde(default)]
+    pub owner_id: Option<i64>,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -111,6 +125,143 @@ fn parse_flexible_date(input: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(s, "%d/%m/%Y"))
         .ok()
+}
+
+fn sanitize_interval(val: f64, fallback: f64) -> f64 {
+    let base = if val.is_finite() { val } else { fallback };
+    let safe = if base.is_finite() { base } else { 24.0 };
+    safe.clamp(1.0, 168.0)
+}
+
+fn validate_optional_date_range(
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<(Option<String>, Option<String>), &'static str> {
+    let parsed_start = match start.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(parse_flexible_date(s).ok_or("Invalid range_start date.")?),
+        None => None,
+    };
+    let parsed_end = match end.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(e) => Some(parse_flexible_date(e).ok_or("Invalid range_end date.")?),
+        None => None,
+    };
+    if let (Some(s), Some(e)) = (parsed_start, parsed_end) {
+        if s > e {
+            return Err("range_start must not be after range_end.");
+        }
+    }
+    Ok((
+        parsed_start.map(|d| d.format("%Y-%m-%d").to_string()),
+        parsed_end.map(|d| d.format("%Y-%m-%d").to_string()),
+    ))
+}
+
+async fn require_api_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    required_scope: &str,
+) -> Result<i64, Response> {
+    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION) {
+        let auth = auth_hdr.to_str().unwrap_or("");
+        let Some(secret) = auth.strip_prefix("Bearer ").map(str::trim) else {
+            return Err(err_resp(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "Provide Authorization: Bearer phk_... header.",
+            )
+            .into_response());
+        };
+        if secret.is_empty() {
+            return Err(err_resp(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "Bearer token is empty.",
+            )
+            .into_response());
+        }
+        let hash = hash_api_token(secret);
+        let tok = match state.database.get_active_api_token_by_hash(&hash).await {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                return Err(err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_token",
+                    "API token is invalid or has been revoked.",
+                )
+                .into_response());
+            }
+            Err(e) => {
+                tracing::error!("db error verifying api token: {e}");
+                return Err(err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "Internal server error.",
+                )
+                .into_response());
+            }
+        };
+        let has_scope = tok
+            .scopes
+            .split(',')
+            .map(str::trim)
+            .any(|s| s == required_scope);
+        if !has_scope {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "insufficient_scope",
+                "API token lacks the required scope for this operation.",
+            )
+            .into_response());
+        }
+        let _ = state.database.touch_api_token_last_used(&tok.id).await;
+        return Ok(tok.owner_user_id);
+    }
+
+    if state.config.auth_mode.eq_ignore_ascii_case("disabled") {
+        let user = state
+            .database
+            .get_or_create_user("local-workspace", "Phenikaa Student")
+            .await
+            .map_err(|e| {
+                tracing::error!("db error resolving local user: {e}");
+                err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "Internal server error.",
+                )
+                .into_response()
+            })?;
+        return Ok(user.id);
+    }
+
+    Err(err_resp(
+        StatusCode::UNAUTHORIZED,
+        "missing_token",
+        "Authentication required. Provide Authorization: Bearer phk_... header.",
+    )
+    .into_response())
+}
+
+async fn load_owned_session(
+    state: &AppState,
+    session_id: &str,
+    owner_user_id: i64,
+) -> Result<crate::db::Session, Response> {
+    match state.database.get_session_by_id(session_id).await {
+        Ok(Some(sess)) if sess.owner_user_id == owner_user_id => Ok(sess),
+        Ok(Some(_)) | Ok(None) => {
+            Err(err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response())
+        }
+        Err(e) => {
+            tracing::error!("db error loading session {session_id}: {e}");
+            Err(err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error.",
+            )
+            .into_response())
+        }
+    }
 }
 
 async fn resolve_eduone_session(
@@ -191,33 +342,62 @@ pub async fn health_handler() -> impl IntoResponse {
     ok_resp(payload)
 }
 
-pub async fn list_sessions_handler(State(state): State<AppState>) -> impl IntoResponse {
-    match state.database.list_due_sessions().await {
+pub async fn list_sessions_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "sessions:read").await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    match state.database.list_sessions_by_owner(owner_id).await {
         Ok(sessions) => ok_resp(serde_json::json!(sessions)).into_response(),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()).into_response(),
+        Err(e) => {
+            tracing::error!("list_sessions db error: {e}");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response()
+        }
     }
 }
 
 pub async fn create_session_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<CreateSessionRequest>,
 ) -> impl IntoResponse {
-    if payload.id.is_empty()
-        || payload.id.contains('/')
-        || payload.id.contains('\\')
-        || payload.id.contains("..")
-    {
+    let owner_id = match require_api_auth(&state, &headers, "sessions:write").await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Some(requested_owner) = payload.owner_id {
+        if requested_owner != owner_id {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Cannot create a session for another user.",
+            )
+            .into_response();
+        }
+    }
+    if !is_safe_session_id(&payload.id) {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_id", "invalid session id").into_response();
     }
+    let (range_start, range_end) = match validate_optional_date_range(
+        payload.range_start.as_deref(),
+        payload.range_end.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_range", msg).into_response(),
+    };
+    let interval = sanitize_interval(payload.sync_interval_hours, state.config.sync_interval_hours);
     match state
         .database
         .create_session(
             &payload.id,
-            payload.owner_id,
+            owner_id,
             &payload.label,
-            payload.range_start.as_deref(),
-            payload.range_end.as_deref(),
-            payload.sync_interval_hours,
+            range_start.as_deref(),
+            range_end.as_deref(),
+            interval,
         )
         .await
     {
@@ -228,30 +408,40 @@ pub async fn create_session_handler(
             "user already has an active session",
         )
         .into_response(),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()).into_response(),
+        Err(e) => {
+            tracing::error!("create_session db error: {e}");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response()
+        }
     }
 }
 
 pub async fn get_session_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.database.get_session_by_id(&id).await {
-        Ok(Some(sess)) => ok_resp(serde_json::json!(sess)).into_response(),
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response(),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()).into_response(),
+    let owner_id = match require_api_auth(&state, &headers, "sessions:read").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    match load_owned_session(&state, &id, owner_id).await {
+        Ok(sess) => ok_resp(serde_json::json!(sess)).into_response(),
+        Err(resp) => resp,
     }
 }
 
 pub async fn set_credentials_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(payload): Json<CredentialsRequest>,
 ) -> impl IntoResponse {
-    match state.database.get_session_by_id(&id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response(),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()).into_response(),
+    let owner_id = match require_api_auth(&state, &headers, "sessions:write").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = load_owned_session(&state, &id, owner_id).await {
+        return resp;
     }
 
     let eduone = match resolve_eduone_session(
@@ -269,7 +459,10 @@ pub async fn set_credentials_handler(
 
     let stored = match encode_eduone_credentials(&eduone) {
         Ok(s) => s,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "encode_error", &e.to_string()).into_response(),
+        Err(e) => {
+            tracing::error!("encode_eduone_credentials error: {e}");
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response();
+        }
     };
     let encrypted = state.sync_engine.vault().encrypt(&stored);
     let fp = token_fingerprint(Some(&eduone.access_token)).unwrap_or_default();
@@ -280,7 +473,8 @@ pub async fn set_credentials_handler(
         .update_session_credentials(&id, profile_id, &encrypted, &fp)
         .await
     {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()).into_response();
+        tracing::error!("update_session_credentials db error: {e}");
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response();
     }
 
     state.sync_engine.request_sync(&id).await;
@@ -348,35 +542,57 @@ pub async fn one_shot_export_handler(
             "EduOne authentication expired; refresh your credentials.",
         )
         .into_response(),
-        Err(e) => err_resp(StatusCode::BAD_GATEWAY, "export_failed", &e.to_string()).into_response(),
+        Err(e) => {
+            tracing::error!("one_shot_export upstream error: {e}");
+            err_resp(
+                StatusCode::BAD_GATEWAY,
+                "export_failed",
+                "Failed to fetch calendar from EduOne.",
+            )
+            .into_response()
+        }
     }
 }
 
 pub async fn trigger_sync_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.database.get_session_by_id(&id).await {
-        Ok(Some(sess)) => {
-            state.sync_engine.request_sync(&sess.id).await;
-            ok_resp(serde_json::json!({
-                "message": "sync requested",
-                "session_id": sess.id
-            }))
-            .into_response()
-        }
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response(),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()).into_response(),
-    }
+    let owner_id = match require_api_auth(&state, &headers, "sync:write").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    let sess = match load_owned_session(&state, &id, owner_id).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    state.sync_engine.request_sync(&sess.id).await;
+    ok_resp(serde_json::json!({
+        "message": "sync requested",
+        "session_id": sess.id
+    }))
+    .into_response()
 }
 
 pub async fn get_sync_runs_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "sessions:read").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = load_owned_session(&state, &id, owner_id).await {
+        return resp;
+    }
     match state.database.get_sync_runs(&id, 20).await {
         Ok(runs) => ok_resp(serde_json::json!(runs)).into_response(),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()).into_response(),
+        Err(e) => {
+            tracing::error!("get_sync_runs db error: {e}");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response()
+        }
     }
 }
 
@@ -393,11 +609,39 @@ pub struct GoogleCallbackQuery {
 
 pub async fn google_auth_url_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<GoogleAuthUrlQuery>,
 ) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "sessions:write").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    let sess = match load_owned_session(&state, &query.session_id, owner_id).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     match &state.google_service {
         Some(gsync) => {
-            let url = crate::google::authorization_url(&gsync.config, &query.session_id);
+            let oauth_state = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            let expires_at = (Utc::now() + Duration::minutes(10)).to_rfc3339();
+            if let Err(e) = state
+                .database
+                .create_oauth_state(&oauth_state, &sess.id, owner_id, &expires_at)
+                .await
+            {
+                tracing::error!("create_oauth_state db error: {e}");
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "Internal server error.",
+                )
+                .into_response();
+            }
+            let url = crate::google::authorization_url(&gsync.config, &oauth_state);
             ok_resp(serde_json::json!({ "url": url })).into_response()
         }
         None => err_resp(
@@ -413,42 +657,467 @@ pub async fn google_callback_handler(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<GoogleCallbackQuery>,
 ) -> impl IntoResponse {
-    match &state.google_service {
-        Some(gsync) => match gsync.exchange_code(&query.state, &query.code).await {
-            Ok(_) => {
-                state.sync_engine.request_sync(&query.state).await;
-                ok_resp(serde_json::json!({
-                    "message": "Google Calendar connected successfully",
-                    "session_id": query.state
-                }))
-                .into_response()
-            }
-            Err(e) => err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "oauth_exchange_failed",
-                &e.to_string(),
-            )
-            .into_response(),
-        },
-        None => err_resp(
+    let Some(gsync) = &state.google_service else {
+        return err_resp(
             StatusCode::BAD_REQUEST,
             "not_configured",
             "Google OAuth is not configured on this server",
         )
+        .into_response();
+    };
+    let (session_id, _owner_id) = match state.database.consume_oauth_state(&query.state).await {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_state",
+                "Invalid or expired OAuth state parameter.",
+            )
+            .into_response();
+        }
+        Err(e) => {
+            tracing::error!("consume_oauth_state db error: {e}");
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error.",
+            )
+            .into_response();
+        }
+    };
+    match gsync.exchange_code(&session_id, &query.code).await {
+        Ok(_) => {
+            state.sync_engine.request_sync(&session_id).await;
+            ok_resp(serde_json::json!({
+                "message": "Google Calendar connected successfully",
+                "session_id": session_id
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            tracing::error!("google oauth exchange failed: {e}");
+            err_resp(
+                StatusCode::BAD_GATEWAY,
+                "oauth_exchange_failed",
+                "Google OAuth token exchange failed.",
+            )
+            .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GoogleDisconnectRequest {
+    pub session_id: String,
+}
+
+pub async fn google_disconnect_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<GoogleDisconnectRequest>,
+) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "sessions:write").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    let sid = payload.session_id.trim();
+    if sid.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_id", "session_id is required").into_response();
+    }
+    if let Err(resp) = load_owned_session(&state, sid, owner_id).await {
+        return resp;
+    }
+    let res = if let Some(ref gsync) = state.google_service {
+        gsync
+            .revoke_and_disconnect(sid)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        state
+            .database
+            .delete_google_connection(sid)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    match res {
+        Ok(()) => ok_resp(serde_json::json!({
+            "disconnected": true,
+            "session_id": sid
+        }))
         .into_response(),
+        Err(e) => {
+            tracing::error!("google_disconnect error: {e}");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response()
+        }
+    }
+}
+
+pub async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
+    ok_resp(serde_json::json!({
+        "status": "ok",
+        "service": "phenikaa-calendar-server",
+        "portal": "student.eduone.edu.vn",
+        "auth_mode": state.config.auth_mode,
+        "google_oauth_configured": state.config.google_oauth_configured(),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct PatchSessionRequest {
+    #[serde(default)]
+    pub range_start: Option<String>,
+    #[serde(default)]
+    pub range_end: Option<String>,
+    #[serde(default)]
+    pub sync_interval_hours: Option<f64>,
+}
+
+pub async fn patch_session_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<PatchSessionRequest>,
+) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "sessions:write").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    let existing = match load_owned_session(&state, &id, owner_id).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let start_raw = payload.range_start.or(existing.range_start);
+    let end_raw = payload.range_end.or(existing.range_end);
+    let (start, end) = match validate_optional_date_range(start_raw.as_deref(), end_raw.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_range", msg).into_response(),
+    };
+    let interval = sanitize_interval(
+        payload
+            .sync_interval_hours
+            .or(existing.sync_interval_hours)
+            .unwrap_or(state.config.sync_interval_hours),
+        state.config.sync_interval_hours,
+    );
+    if let Err(e) = state
+        .database
+        .update_session_settings(&id, start.as_deref(), end.as_deref(), interval)
+        .await
+    {
+        tracing::error!("patch_session db error: {e}");
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response();
+    }
+    match state.database.get_session_by_id(&id).await {
+        Ok(Some(updated)) => ok_resp(serde_json::json!(updated)).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response(),
+        Err(e) => {
+            tracing::error!("patch_session reload db error: {e}");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response()
+        }
+    }
+}
+
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..")
+}
+
+pub async fn delete_session_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "sessions:write").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    if !is_safe_session_id(&id) {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_id", "invalid session id").into_response();
+    }
+    if let Err(resp) = load_owned_session(&state, &id, owner_id).await {
+        return resp;
+    }
+    match state.database.delete_session(&id).await {
+        Ok(true) => {
+            let export_dir = state.config.exports_dir().join(&id);
+            if export_dir.exists() {
+                let _ = tokio::fs::remove_dir_all(&export_dir).await;
+            }
+            let profile_dir = state.config.state_dir.join("browser-profiles").join(&id);
+            if profile_dir.exists() {
+                let _ = tokio::fs::remove_dir_all(&profile_dir).await;
+            }
+            ok_resp(serde_json::json!({ "deleted": true, "id": id })).into_response()
+        }
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "session not found").into_response(),
+        Err(e) => {
+            tracing::error!("delete_session db error: {e}");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response()
+        }
+    }
+}
+
+pub async fn get_session_events_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "events:read").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    if !is_safe_session_id(&id) {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_id", "invalid session id").into_response();
+    }
+    if let Err(resp) = load_owned_session(&state, &id, owner_id).await {
+        return resp;
+    }
+    let path = state.config.exports_dir().join(&id).join("calendar.json");
+    if !path.is_file() {
+        return ok_resp(serde_json::json!({ "session_id": id, "events": [] })).into_response();
+    }
+    match tokio::fs::read_to_string(&path).await {
+        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(val) => ok_resp(serde_json::json!({ "session_id": id, "events": val })).into_response(),
+            Err(_) => ok_resp(serde_json::json!({ "session_id": id, "events": [] })).into_response(),
+        },
+        Err(_) => ok_resp(serde_json::json!({ "session_id": id, "events": [] })).into_response(),
+    }
+}
+
+pub async fn get_session_exports_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "events:read").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    if !is_safe_session_id(&id) {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_id", "invalid session id").into_response();
+    }
+    if let Err(resp) = load_owned_session(&state, &id, owner_id).await {
+        return resp;
+    }
+    let dir = state.config.exports_dir().join(&id);
+    let mut files = Vec::new();
+    for name in ["calendar.ics", "calendar.xlsx", "calendar.json"] {
+        if dir.join(name).is_file() {
+            files.push(serde_json::json!({
+                "filename": name,
+                "url": format!("/exports/{id}/{name}"),
+            }));
+        }
+    }
+    ok_resp(serde_json::json!({ "session_id": id, "exports": files })).into_response()
+}
+
+fn hash_api_token(secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(secret.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn token_summary(t: &ApiToken) -> serde_json::Value {
+    let scopes: Vec<&str> = t
+        .scopes
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    serde_json::json!({
+        "id": t.id,
+        "name": t.name,
+        "token_prefix": t.token_prefix,
+        "scopes": scopes,
+        "created_at": t.created_at,
+        "last_used_at": t.last_used_at,
+        "revoked_at": t.revoked_at,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct CreateApiTokenRequest {
+    pub name: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+pub async fn list_tokens_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "tokens:read").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    match state.database.list_api_tokens(owner_id).await {
+        Ok(tokens) => {
+            let items: Vec<serde_json::Value> = tokens.iter().map(token_summary).collect();
+            ok_resp(serde_json::json!(items)).into_response()
+        }
+        Err(e) => {
+            tracing::error!("list_tokens db error: {e}");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response()
+        }
+    }
+}
+
+pub async fn create_token_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateApiTokenRequest>,
+) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "tokens:write").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    let name = payload.name.trim();
+    if name.is_empty() || name.len() > 100 {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_name",
+            "Token name must be between 1 and 100 characters.",
+        )
+        .into_response();
+    }
+    if payload.scopes.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_scopes",
+            "Select at least one scope.",
+        )
+        .into_response();
+    }
+    let mut clean_scopes = Vec::new();
+    for s in &payload.scopes {
+        let trimmed = s.trim();
+        if !ALLOWED_SCOPES.contains(&trimmed) {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_scopes",
+                &format!("Unsupported scope: {trimmed}"),
+            )
+            .into_response();
+        }
+        if !clean_scopes.contains(&trimmed.to_string()) {
+            clean_scopes.push(trimmed.to_string());
+        }
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let secret = format!(
+        "phk_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let prefix = secret[..12].to_string();
+    let hash = hash_api_token(&secret);
+    let scopes_csv = clean_scopes.join(",");
+
+    match state
+        .database
+        .create_api_token(&id, owner_id, &hash, &prefix, name, &scopes_csv)
+        .await
+    {
+        Ok(tok) => {
+            let mut body = token_summary(&tok);
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("token".to_string(), serde_json::json!(secret));
+            }
+            (
+                StatusCode::CREATED,
+                Json(ApiResponse {
+                    ok: true,
+                    data: Some(body),
+                    error: None,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!("create_token db error: {e}");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response()
+        }
+    }
+}
+
+pub async fn revoke_token_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "tokens:write").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    match state.database.revoke_api_token_for_owner(&id, owner_id).await {
+        Ok(true) => ok_resp(serde_json::json!({ "revoked": true, "id": id })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "API token not found or already revoked").into_response(),
+        Err(e) => {
+            tracing::error!("revoke_token db error: {e}");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response()
+        }
+    }
+}
+
+pub async fn me_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let Some(secret) = auth.strip_prefix("Bearer ").map(str::trim) else {
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "missing_token",
+            "Provide Authorization: Bearer phk_... header.",
+        )
+        .into_response();
+    };
+    if secret.is_empty() {
+        return err_resp(StatusCode::UNAUTHORIZED, "invalid_token", "Bearer token is empty.").into_response();
+    }
+    let hash = hash_api_token(secret);
+    match state.database.get_active_api_token_by_hash(&hash).await {
+        Ok(Some(tok)) => {
+            let _ = state.database.touch_api_token_last_used(&tok.id).await;
+            ok_resp(token_summary(&tok)).into_response()
+        }
+        Ok(None) => err_resp(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "API token is invalid or has been revoked.",
+        )
+        .into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()).into_response(),
     }
 }
 
 pub fn api_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/status", get(status_handler))
+        .route("/me", get(me_handler))
+        .route("/tokens", get(list_tokens_handler).post(create_token_handler))
+        .route("/tokens/{id}", delete(revoke_token_handler))
         .route("/export/one-shot", post(one_shot_export_handler))
         .route("/sessions", get(list_sessions_handler).post(create_session_handler))
-        .route("/sessions/{id}", get(get_session_handler))
+        .route(
+            "/sessions/{id}",
+            get(get_session_handler)
+                .patch(patch_session_handler)
+                .delete(delete_session_handler),
+        )
         .route("/sessions/{id}/credentials", post(set_credentials_handler))
         .route("/sessions/{id}/sync", post(trigger_sync_handler))
         .route("/sessions/{id}/sync_runs", get(get_sync_runs_handler))
+        .route("/sessions/{id}/events", get(get_session_events_handler))
+        .route("/sessions/{id}/exports", get(get_session_exports_handler))
         .route("/google/auth_url", get(google_auth_url_handler))
         .route("/google/callback", get(google_callback_handler))
+        .route("/google/disconnect", post(google_disconnect_handler))
         .with_state(state)
 }

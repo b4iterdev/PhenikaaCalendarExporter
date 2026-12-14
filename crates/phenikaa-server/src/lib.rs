@@ -3,6 +3,8 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod google;
+pub mod login_broker;
+pub(crate) mod pages;
 pub mod sync;
 pub mod web;
 

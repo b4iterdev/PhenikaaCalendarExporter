@@ -14,6 +14,7 @@ use tower::ServiceExt;
 async fn test_health_and_session_routes() {
     let temp = tempdir().unwrap();
     let mut config = ServerConfig::default();
+    config.auth_mode = "disabled".to_string();
     config.state_dir = temp.path().to_path_buf();
     config.ensure_dirs().unwrap();
 
@@ -39,16 +40,442 @@ async fn test_health_and_session_routes() {
     assert_eq!(json["ok"], true);
     assert_eq!(json["data"]["status"], "ok");
 
-    // 2. Landing page
+    // 2. Landing page (VI default + EN query)
     let req = Request::builder().uri("/").body(Body::empty()).unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("cache-control").unwrap(), "no-store");
+    let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(body.contains("Xuất lịch nhanh"));
+    assert!(body.contains("student.eduone.edu.vn"));
+    assert!(body.contains(".auth.json"));
+    assert!(body.contains("name=\"email\""));
+    assert!(body.contains("name=\"password\""));
 
-    // 3. Path traversal rejection
+    let req = Request::builder().uri("/?lang=en").body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(body.contains("Quick export"));
+
+    // 3. Public & workspace pages (/about, /dashboard, /developers, /settings, /privacy, /terms)
+    for path in ["/about", "/dashboard", "/developers", "/settings", "/privacy", "/terms"] {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "expected 200 for {path}");
+        assert_eq!(res.headers().get("cache-control").unwrap(), "no-store");
+    }
+
+    // 3b. Dashboard create session flow
+    let req = Request::builder()
+        .method("POST")
+        .uri("/dashboard/sessions")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("label=HK1+2026&range_start=2026-08-01&range_end=2027-07-31&sync_interval_hours=24"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get("location").unwrap(), "/dashboard");
+
+    let req = Request::builder().uri("/dashboard").body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let dash_body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(dash_body.contains("HK1 2026"));
+    assert!(dash_body.contains("js-delete-session"));
+    assert!(dash_body.contains("js-auth-file"));
+    assert!(dash_body.contains("/login"));
+    assert!(!dash_body.contains("name=\"sync_interval_hours\""));
+    assert!(dash_body.contains("js-creds-form"));
+    assert!(dash_body.contains("js-bookmarklet-link"));
+    assert!(dash_body.contains("#eduone-connect="));
+
+    // 3c. Developers page renders Token Manager and escapes XSS in token names
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/tokens")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"<script>alert(1)</script>","scopes":["me:read"]}"#))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    let req = Request::builder().uri("/developers").body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let dev_body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(dev_body.contains("create-token-form"));
+    assert!(dev_body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!dev_body.contains("<script>alert(1)</script>"));
+
+    // 3d. Settings danger zone: wrong confirmation rejected, DELETE clears workspace
+    let req = Request::builder()
+        .method("POST")
+        .uri("/account/delete")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("confirmation=nope"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/account/delete")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("confirmation=DELETE"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get("location").unwrap(), "/settings");
+
+    // 4. Language switch cookie & open-redirect guard
+    let req = Request::builder()
+        .uri("/language?lang=en&next=//evil.example")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get("location").unwrap(), "/");
+    assert!(res
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("phenikaa_lang=en"));
+
+    // 5. One-shot download validation
+    let req = Request::builder()
+        .method("POST")
+        .uri("/export/download")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"start":"2026-09-01","end":"2026-08-01","format":"ics","accessToken":"tok"}"#))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Path traversal rejection
     let req = Request::builder()
         .uri("/exports/..%2F..%2Fetc/calendar.json")
         .body(Body::empty())
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     assert!(res.status() == StatusCode::BAD_REQUEST || res.status() == StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_api_token_crud_and_revocation() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "disabled".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(config.clone(), database.clone(), vault, None));
+    let app = create_app(config, database, sync_engine, None);
+
+    // Invalid scope rejected
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/tokens")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"Bad","scopes":["root:all"]}"#))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Create valid token
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/tokens")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"CLI Sync","scopes":["me:read","sessions:read"]}"#))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let secret = created["data"]["token"].as_str().unwrap().to_string();
+    let tok_id = created["data"]["id"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("phk_"));
+
+    // /api/v1/me accepts bearer token
+    let req = Request::builder()
+        .uri("/api/v1/me")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let me: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(me["data"]["name"], "CLI Sync");
+
+    // List tokens omits token_hash
+    let req = Request::builder().uri("/api/v1/tokens").body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let list_bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let list_str = String::from_utf8(list_bytes.to_vec()).unwrap();
+    assert!(!list_str.contains("token_hash"));
+    assert!(list_str.contains("CLI Sync"));
+
+    // Revoke token
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/v1/tokens/{tok_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Revoked token rejected on /api/v1/me
+    let req = Request::builder()
+        .uri("/api/v1/me")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_session_patch_delete_events_status_healthz() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "disabled".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let user = database.get_or_create_user("local-workspace", "Student").await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(config.clone(), database.clone(), vault, None));
+    let app = create_app(config, database, sync_engine, None);
+
+    // /healthz and /api/v1/status
+    let res = app.clone().oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app.clone().oneshot(Request::builder().uri("/api/v1/status").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Create session
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/sessions")
+        .header("content-type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"id":"s-test","owner_id":{},"label":"Sem 1","range_start":"2026-08-01","range_end":"2027-01-31","sync_interval_hours":24}}"#,
+            user.id
+        )))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Events before sync returns 200 with empty array
+    let res = app.clone().oneshot(Request::builder().uri("/api/v1/sessions/s-test/events").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let ev: serde_json::Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ev["data"]["events"].as_array().unwrap().len(), 0);
+
+    // Patch session
+    let req = Request::builder()
+        .method("PATCH")
+        .uri("/api/v1/sessions/s-test")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"range_start":"2026-09-01","range_end":"2027-02-01","sync_interval_hours":12}"#))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Delete session
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/api/v1/sessions/s-test")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app.clone().oneshot(Request::builder().uri("/api/v1/sessions/s-test").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_auth_enforcement_scopes_idor_and_no_ciphertext_leak() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "oidc".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let user_a = database.get_or_create_user("sub-a", "Alice").await.unwrap();
+    let user_b = database.get_or_create_user("sub-b", "Bob").await.unwrap();
+
+    // Seed tokens for Alice (read-only) and Bob (full sessions)
+    let hash = |s: &str| {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(s.as_bytes());
+        hex::encode(h.finalize())
+    };
+    let tok_a = "phk_alice_readonly_token";
+    let tok_b = "phk_bob_full_token";
+    database
+        .create_api_token("t-a", user_a.id, &hash(tok_a), "phk_alice_re", "Alice RO", "sessions:read")
+        .await
+        .unwrap();
+    database
+        .create_api_token("t-b", user_b.id, &hash(tok_b), "phk_bob_full", "Bob Full", "sessions:read,sessions:write")
+        .await
+        .unwrap();
+
+    // Create a session for Bob with encrypted credentials
+    database
+        .create_session("bob-sess", user_b.id, "Bob Sem", None, None, 24.0)
+        .await
+        .unwrap();
+    let enc = vault.encrypt("super-secret-jwt");
+    database
+        .update_session_credentials("bob-sess", "bob-prof", &enc, "fp1234567890")
+        .await
+        .unwrap();
+
+    let sync_engine = Arc::new(SyncEngine::new(config.clone(), database.clone(), vault, None));
+    let app = create_app(config, database, sync_engine, None);
+
+    // 1. Unauthenticated requests rejected in oidc mode
+    for uri in ["/dashboard", "/api/v1/sessions", "/api/v1/tokens", "/exports/bob-sess/calendar.ics"] {
+        let res = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "expected 401 for {uri}");
+        assert!(res.headers().get("access-control-allow-origin").is_none());
+    }
+
+    // 2. Scope enforcement: Alice (sessions:read only) cannot create a session
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/sessions")
+        .header("authorization", format!("Bearer {tok_a}"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"id":"alice-sess","label":"A"}"#))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 3. IDOR protection: Alice cannot read Bob's session
+    let req = Request::builder()
+        .uri("/api/v1/sessions/bob-sess")
+        .header("authorization", format!("Bearer {tok_a}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // 4. Bob can read his own session, and token_encrypted is NEVER serialized
+    let req = Request::builder()
+        .uri("/api/v1/sessions/bob-sess")
+        .header("authorization", format!("Bearer {tok_b}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(!body.contains("token_encrypted"));
+    assert!(!body.contains(&enc));
+}
+
+#[tokio::test]
+async fn test_csrf_open_redirect_and_oauth_state_security() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "disabled".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost:8416/api/v1/google/callback".to_string();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let google = phenikaa_server::GoogleCalendarService::new(
+        phenikaa_server::GoogleOAuthConfig {
+            client_id: config.google_client_id.clone(),
+            client_secret: config.google_client_secret.clone(),
+            redirect_uri: config.google_redirect_uri.clone(),
+        },
+        database.clone(),
+        vault.clone(),
+    );
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault,
+        Some(google.clone()),
+    ));
+    let app = create_app(config, database, sync_engine, Some(google));
+
+    // 1. Backslash open redirect blocked
+    let req = Request::builder()
+        .uri("/language?lang=en&next=/%5Cevil.example")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get("location").unwrap(), "/");
+
+    // 2. Cross-site POST blocked by CSRF guard
+    let req = Request::builder()
+        .method("POST")
+        .uri("/account/delete")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("sec-fetch-site", "cross-site")
+        .body(Body::from("confirmation=DELETE"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 3. Forged Google OAuth callback state rejected
+    let req = Request::builder()
+        .uri("/api/v1/google/callback?code=fake&state=forged-session-id")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_sync_updates_last_sync_at_and_single_sync_run_row() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let user = database.get_or_create_user("sync-user", "Sync").await.unwrap();
+    let session = database
+        .create_session("sync-sess", user.id, "Sync", None, None, 24.0)
+        .await
+        .unwrap();
+
+    let sync_engine = Arc::new(SyncEngine::new(config, database.clone(), vault, None));
+    let res = sync_engine.sync_session(&session).await;
+    assert!(!res.ok);
+
+    // Single sync_run row updated in place (not duplicated)
+    let runs = database.get_sync_runs("sync-sess", 10).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].finished_at.is_some());
+
+    // Session last_sync_at, last_sync_status, last_sync_error, and needs_human status updated
+    let updated = database.get_session_by_id("sync-sess").await.unwrap().unwrap();
+    assert!(updated.last_sync_at.is_some());
+    assert_eq!(updated.last_sync_status.as_deref(), Some("error"));
+    assert!(updated.last_sync_error.is_some());
+    assert_eq!(updated.status, "needs_human");
 }
