@@ -5,7 +5,7 @@ use crate::sync::SyncEngine;
 use axum::{
     body::Body,
     extract::Path,
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -20,20 +20,37 @@ pub async fn healthz_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true }))
 }
 
-pub async fn root_handler() -> Html<String> {
-    Html(pages::home_page())
+pub fn lang_from_headers(headers: &HeaderMap) -> &'static str {
+    let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
+        return "en";
+    };
+    for part in raw.split(';') {
+        if let Some(val) = part.trim().strip_prefix("phenikaa_lang=") {
+            if val == "vi" {
+                return "vi";
+            }
+            if val == "en" {
+                return "en";
+            }
+        }
+    }
+    "en"
 }
 
-pub async fn about_handler() -> Html<String> {
-    Html(pages::about_page())
+pub async fn root_handler(headers: HeaderMap) -> Html<String> {
+    Html(pages::home_page_lang(lang_from_headers(&headers)))
 }
 
-pub async fn privacy_handler() -> Html<String> {
-    Html(pages::privacy_page())
+pub async fn about_handler(headers: HeaderMap) -> Html<String> {
+    Html(pages::about_page_lang(lang_from_headers(&headers)))
 }
 
-pub async fn terms_handler() -> Html<String> {
-    Html(pages::terms_page())
+pub async fn privacy_handler(headers: HeaderMap) -> Html<String> {
+    Html(pages::privacy_page_lang(lang_from_headers(&headers)))
+}
+
+pub async fn terms_handler(headers: HeaderMap) -> Html<String> {
+    Html(pages::terms_page_lang(lang_from_headers(&headers)))
 }
 
 pub async fn download_export(

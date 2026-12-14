@@ -330,7 +330,8 @@ pub async fn dashboard(State(state): State<WebState>, headers: HeaderMap) -> Res
     let body = format!(
         r#"<main><section class="page-heading"><h1>Dashboard</h1><p class="page-description">Signed in as {name}. Google account {email}.</p><form method="post" action="/auth/logout"><button class="button button--quiet" type="submit">Sign out</button></form></section>{session_block}</main>"#
     );
-    html_page(StatusCode::OK,    pages::layout("Dashboard", "dashboard", &body))
+    let lang = crate::web::lang_from_headers(&headers);
+    html_page(StatusCode::OK, pages::layout_lang("Dashboard", "dashboard", &body, lang))
 }
 
 #[derive(Deserialize)]
@@ -530,8 +531,11 @@ pub async fn settings_page(State(state): State<WebState>, headers: HeaderMap) ->
         Some(session) => {
             let sid = esc(&session.id);
             let label = esc(&session.label);
+            let range_start = esc(session.range_start.as_deref().unwrap_or(""));
+            let range_end = esc(session.range_end.as_deref().unwrap_or(""));
+            let interval = session.sync_interval_hours.unwrap_or(24.0);
             format!(
-                r#"<section class="settings-card"><h2>Phenikaa session</h2><p>{label}</p><form method="post" action="/sessions/{sid}/google/disconnect"><input type="hidden" name="csrf" value="{csrf}"><button class="button button--quiet" type="submit">Disconnect Google Calendar</button></form></section>"#
+                r#"<section class="settings-card"><h2>Phenikaa session</h2><p>{label}</p><form method="post" action="/sessions/{sid}/range" class="export-form"><input type="hidden" name="csrf" value="{csrf}"><label>Label <input name="label" value="{label}"></label><div class="date-row"><label>From <input type="date" name="range_start" value="{range_start}"></label><label>To <input type="date" name="range_end" value="{range_end}"></label></div><label>Sync interval (hours) <input type="number" step="0.5" min="1" name="sync_interval_hours" value="{interval}"></label><button class="button button--primary" type="submit">Save range</button></form><form method="post" action="/sessions/{sid}/google/disconnect"><input type="hidden" name="csrf" value="{csrf}"><button class="button button--quiet" type="submit">Disconnect Google Calendar</button></form></section>"#
             )
         }
         None => r#"<section class="settings-card"><h2>Phenikaa session</h2><p>No session connected.</p></section>"#.to_string(),
@@ -539,7 +543,8 @@ pub async fn settings_page(State(state): State<WebState>, headers: HeaderMap) ->
     let body = format!(
         r#"<main><section class="page-heading"><h1>Settings</h1></section>{session_block}<section class="settings-card"><h2>Google sync</h2><p>Pause stops scheduled sync. It does not revoke Google access and it does not change the calendar in Google.</p>{sync_form}</section><section class="settings-card"><h2>Delete account</h2><p>Deletes this app account, the Phenikaa session, and the stored Google connection. The Google calendar itself is left in place. Type DELETE to confirm.</p><form method="post" action="/account/delete"><input type="hidden" name="csrf" value="{csrf}"><label>Type DELETE <input name="confirmation" autocomplete="off" required></label><button class="button button--danger" type="submit">Delete account</button></form></section></main>"#
     );
-    html_page(StatusCode::OK, pages::layout("Settings", "settings", &body))
+    let lang = crate::web::lang_from_headers(&headers);
+    html_page(StatusCode::OK, pages::layout_lang("Settings", "settings", &body, lang))
 }
 
 #[derive(Deserialize)]
@@ -666,9 +671,201 @@ pub async fn developers_page(State(state): State<WebState>, headers: HeaderMap) 
             .join("")
     };
     let body = format!(
-        r#"<main><section class="page-heading"><h1>Developers</h1><p class="page-description">API tokens. Create one with POST /api/v1/tokens while signed in, sending header X-CSRF-Token. The secret is shown once.</p><p>CSRF for this session: <code>{csrf}</code></p></section><section class="settings-card"><h2>Tokens</h2><ul>{rows}</ul><p><a href="/api/v1/openapi.json">OpenAPI</a></p></section></main>"#
+        r#"<main><section class="page-heading"><h1>Developers</h1><p class="page-description">API tokens for programmatic access.</p></section><section class="settings-card"><h2>Create token</h2><form method="post" action="/developers/tokens" class="export-form"><input type="hidden" name="csrf" value="{csrf}"><label>Name <input name="name" placeholder="My script" maxlength="100" required></label><label>Scopes (space-separated) <input name="scopes" value="me:read sessions:read events:read"></label><button class="button button--primary" type="submit">Create token</button></form></section><section class="settings-card"><h2>Tokens</h2><ul>{rows}</ul><p><a href="/api/v1/openapi.json">OpenAPI</a></p></section></main>"#
     );
-    html_page(StatusCode::OK, pages::layout("Developers", "developers", &body))
+    let lang = crate::web::lang_from_headers(&headers);
+    html_page(StatusCode::OK, pages::layout_lang("Developers", "developers", &body, lang))
+}
+
+#[derive(Deserialize)]
+pub struct CreateTokenForm {
+    csrf: String,
+    name: String,
+    #[serde(default)]
+    scopes: String,
+}
+
+pub async fn create_token_form(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(form): Form<CreateTokenForm>,
+) -> Response {
+    let user = match require_csrf(&state, &headers, &form.csrf).await {
+        Ok(user) => user,
+        Err(resp) => return resp,
+    };
+    let name = form.name.trim();
+    if name.len() > 100 {
+        return html_page(StatusCode::BAD_REQUEST, "Token name must be at most 100 characters.".into());
+    }
+    let allowed = [
+        "me:read",
+        "tokens:read",
+        "tokens:write",
+        "sessions:read",
+        "sessions:write",
+        "events:read",
+        "sync:write",
+    ];
+    let mut scopes: Vec<String> = form
+        .scopes
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    if scopes.is_empty() {
+        scopes.push("me:read".into());
+    }
+    if scopes.iter().any(|s| !allowed.contains(&s.as_str())) {
+        return html_page(StatusCode::BAD_REQUEST, "Unsupported scope requested.".into());
+    }
+    scopes.sort();
+    scopes.dedup();
+    let secret = format!("phk_{}", random_token(32));
+    let token_id = random_token(12);
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(secret.as_bytes()));
+    let scope_str = scopes.join(" ");
+    if let Err(err) = state
+        .database
+        .create_api_token(&token_id, user.id, &hash, &secret[..12], name, &scope_str)
+        .await
+    {
+        return html_page(StatusCode::INTERNAL_SERVER_ERROR, esc(&err.to_string()));
+    }
+    let lang = crate::web::lang_from_headers(&headers);
+    let body = format!(
+        r#"<main><section class="page-heading"><h1>Token created</h1><p class="page-description">Copy this secret now. It will not be shown again.</p></section><section class="settings-card"><p><code>{}</code></p><p><a class="button button--primary" href="/developers">Back to Developers</a></p></section></main>"#,
+        esc(&secret)
+    );
+    html_page(StatusCode::OK, pages::layout_lang("Developers", "developers", &body, lang))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateRangeForm {
+    csrf: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    range_start: String,
+    #[serde(default)]
+    range_end: String,
+    #[serde(default)]
+    sync_interval_hours: Option<f64>,
+}
+
+pub async fn update_session_range_form(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    Form(form): Form<UpdateRangeForm>,
+) -> Response {
+    let user = match require_csrf(&state, &headers, &form.csrf).await {
+        Ok(user) => user,
+        Err(resp) => return resp,
+    };
+    let label = if form.label.trim().is_empty() { None } else { Some(form.label.trim()) };
+    let start = if form.range_start.trim().is_empty() { None } else { Some(form.range_start.trim()) };
+    let end = if form.range_end.trim().is_empty() { None } else { Some(form.range_end.trim()) };
+    if let (Some(s), Some(e)) = (start, end) {
+        let Ok(sd) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") else {
+            return html_page(StatusCode::BAD_REQUEST, "Invalid range_start date".into());
+        };
+        let Ok(ed) = chrono::NaiveDate::parse_from_str(e, "%Y-%m-%d") else {
+            return html_page(StatusCode::BAD_REQUEST, "Invalid range_end date".into());
+        };
+        if sd > ed {
+            return html_page(StatusCode::BAD_REQUEST, "Start date must not be after end date".into());
+        }
+    }
+    let _ = state
+        .database
+        .update_session_range(&session_id, user.id, start, end, form.sync_interval_hours, label)
+        .await;
+    Redirect::to("/settings").into_response()
+}
+
+#[derive(Deserialize)]
+pub struct LanguageQuery {
+    lang: String,
+    #[serde(rename = "return")]
+    return_to: Option<String>,
+}
+
+pub async fn set_language(Query(query): Query<LanguageQuery>) -> Response {
+    if query.lang != "en" && query.lang != "vi" {
+        return html_page(StatusCode::BAD_REQUEST, "unsupported language".into());
+    }
+    let target = match query.return_to.as_deref() {
+        Some(t @ ("/" | "/dashboard" | "/about" | "/settings" | "/developers" | "/privacy" | "/terms")) => t,
+        _ => "/",
+    };
+    let cookie = format!(
+        "phenikaa_lang={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000",
+        query.lang
+    );
+    redirect(target, &[cookie])
+}
+
+#[derive(Deserialize)]
+pub struct QuickExportForm {
+    user_id: String,
+    token_jwt: String,
+    #[serde(default)]
+    range_start: String,
+    #[serde(default)]
+    range_end: String,
+    #[serde(default)]
+    format: String,
+}
+
+pub async fn quick_export(Form(form): Form<QuickExportForm>) -> Response {
+    if form.user_id.trim().is_empty() || form.token_jwt.trim().is_empty() {
+        return html_page(StatusCode::BAD_REQUEST, "user_id and token_jwt are required".into());
+    }
+    let (default_start, default_end) = crate::config::academic_year_range(None);
+    let start = chrono::NaiveDate::parse_from_str(form.range_start.trim(), "%Y-%m-%d").unwrap_or(default_start);
+    let end = chrono::NaiveDate::parse_from_str(form.range_end.trim(), "%Y-%m-%d").unwrap_or(default_end);
+    if start > end {
+        return html_page(StatusCode::BAD_REQUEST, "Start date must not be after end date".into());
+    }
+    let ext = match form.format.as_str() {
+        "json" => "json",
+        "xlsx" => "xlsx",
+        _ => "ics",
+    };
+    let session = phenikaa_core::crypto::BootstrapSession {
+        user_id: form.user_id.trim().to_string(),
+        token_jwt: form.token_jwt.trim().to_string(),
+        root_path: None,
+        extra: std::collections::HashMap::new(),
+    };
+    let dir = std::env::temp_dir().join(format!("phenikaa-webexport-{}", uuid::Uuid::new_v4()));
+    let res = phenikaa_core::client::export_calendar_files(&session, start, end, &dir, "calendar", "Phenikaa", None).await;
+    let response = match res {
+        Ok(_) => {
+            let file_path = dir.join(format!("calendar.{ext}"));
+            match std::fs::read(&file_path) {
+                Ok(bytes) => {
+                    let mime = match ext {
+                        "json" => "application/json; charset=utf-8",
+                        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        _ => "text/calendar; charset=utf-8",
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, mime)
+                        .header(header::CONTENT_DISPOSITION, format!(r#"attachment; filename="calendar.{ext}""#))
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(axum::body::Body::from(bytes))
+                        .unwrap()
+                }
+                Err(e) => html_page(StatusCode::INTERNAL_SERVER_ERROR, esc(&e.to_string())),
+            }
+        }
+        Err(e) => html_page(StatusCode::BAD_GATEWAY, esc(&e.to_string())),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    response
 }
 
 pub async fn revoke_token_form(
@@ -691,13 +888,17 @@ pub fn ui_router(state: WebState) -> Router {
         .route("/auth/google/callback", get(finish_google_login))
         .route("/auth/logout", post(logout))
         .route("/auth/google/authorize", get(start_calendar_oauth))
+        .route("/language", get(set_language))
+        .route("/export", post(quick_export))
         .route("/dashboard", get(dashboard))
         .route("/settings", get(settings_page))
         .route("/developers", get(developers_page))
+        .route("/developers/tokens", post(create_token_form))
         .route("/developers/tokens/{id}/revoke", post(revoke_token_form))
         .route("/account/google/pause", post(pause_google))
         .route("/account/google/resume", post(resume_google))
         .route("/account/delete", post(delete_account))
+        .route("/sessions/{id}/range", post(update_session_range_form))
         .route("/sessions/{id}/google/disconnect", post(disconnect_google))
         .route("/sessions", post(create_phenikaa_session))
         .route("/sessions/portal-login", post(start_portal_login))

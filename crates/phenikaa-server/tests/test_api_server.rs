@@ -80,6 +80,36 @@ async fn test_health_and_session_routes() {
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
+    let req = Request::builder()
+        .uri("/language?lang=vi&return=/about")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get("location").unwrap(), "/about");
+    let cookie = res.headers().get("set-cookie").unwrap().to_str().unwrap();
+    assert!(cookie.contains("phenikaa_lang=vi"));
+
+    let req = Request::builder()
+        .uri("/")
+        .header("cookie", "phenikaa_lang=vi")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("Xuất nhanh"));
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/export")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("user_id=&token_jwt="))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
     for path in ["/about", "/privacy", "/terms"] {
         let req = Request::builder().uri(path).body(Body::empty()).unwrap();
         let res = app.clone().oneshot(req).await.unwrap();

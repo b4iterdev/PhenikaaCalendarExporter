@@ -58,6 +58,15 @@ Signed-in pages:
 
 Not in this slice: `/language`, the old bilingual copy, and removing or hiding the Google calendar itself.
 
+## Slice 5 — language switch, quick export form, range edit, token form (this change)
+
+- `GET /language?lang=vi|en&return=...` — sets `phenikaa_lang` cookie and redirects 303. All public and signed-in pages honor it.
+- `/` now includes the Quick export form (`POST /export`) for `user_id`, `token_jwt`, date range, and format (`.ics`, `.xlsx`, `.json`) without storing credentials.
+- `/settings` adds `POST /sessions/{id}/range` to edit label, `range_start`, `range_end`, and `sync_interval_hours`.
+- `/developers` adds `POST /developers/tokens` form to mint a token and display the one-time `phk_...` secret in the browser.
+
+Still unported: OIDC mode (non-Google login), saved-HTML file upload in `/export`, ZIP bundle response, per-token rate limit, full OpenAPI spec, Google Calendar hide/delete/revoke on account deletion, and live MJPEG Playwright stream.
+
 ## Out of this map
 
 Web3 token gate, Celo credits. Different repo.

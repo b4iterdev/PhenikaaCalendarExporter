@@ -11,14 +11,19 @@ fn policy_contact() -> String {
 }
 
 pub fn layout(title: &str, active: &str, body: &str) -> String {
+    layout_lang(title, active, body, "en")
+}
+
+pub fn layout_lang(title: &str, active: &str, body: &str, lang: &str) -> String {
+    let lang = if lang == "vi" { "vi" } else { "en" };
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><link rel="stylesheet" href="/static/styles.css"></head><body>{nav}{body}<footer><p><a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></p></footer></body></html>"#,
+        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><link rel="stylesheet" href="/static/styles.css"></head><body>{nav}{body}<footer><p><a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></p></footer></body></html>"#,
         title = esc(title),
-        nav = nav(active),
+        nav = nav(active, lang),
     )
 }
 
-fn nav(active: &str) -> String {
+fn nav(active: &str, lang: &str) -> String {
     let item = |href: &str, key: &str, label: &str| {
         let class = if active == key {
             "nav-link nav-link--active"
@@ -27,40 +32,126 @@ fn nav(active: &str) -> String {
         };
         format!(r#"<a class="{class}" href="{href}">{label}</a>"#)
     };
+    let (export, about, dashboard, settings, developers) = if lang == "vi" {
+        ("Xuất nhanh", "Giới thiệu", "Bảng điều khiển", "Cài đặt", "Nhà phát triển")
+    } else {
+        ("Quick export", "About", "Dashboard", "Settings", "Developers")
+    };
+    let here = match active {
+        "home" => "/",
+        "about" => "/about",
+        "dashboard" => "/dashboard",
+        "settings" => "/settings",
+        "developers" => "/developers",
+        _ => "/",
+    };
+    let vi = if lang == "vi" { "nav-link nav-link--active" } else { "nav-link" };
+    let en = if lang == "vi" { "nav-link" } else { "nav-link nav-link--active" };
     format!(
-        r#"<header class="site-header"><a class="brand" href="/"><span class="brand-mark">P</span><span>PHENIKAA <b>CALENDAR</b></span></a><nav class="app-nav">{export}{about}{dashboard}{settings}{developers}</nav></header>"#,
-        export = item("/", "home", "Quick export"),
-        about = item("/about", "about", "About"),
-        dashboard = item("/dashboard", "dashboard", "Dashboard"),
-        settings = item("/settings", "settings", "Settings"),
-        developers = item("/developers", "developers", "Developers"),
+        r#"<header class="site-header"><a class="brand" href="/"><span class="brand-mark">P</span><span>PHENIKAA <b>CALENDAR</b></span></a><nav class="app-nav">{export}{about}{dashboard}{settings}{developers}</nav><div class="header-meta"><a class="{vi}" href="/language?lang=vi&return={here}">VI</a><a class="{en}" href="/language?lang=en&return={here}">EN</a></div></header>"#,
+        export = item("/", "home", export),
+        about = item("/about", "about", about),
+        dashboard = item("/dashboard", "dashboard", dashboard),
+        settings = item("/settings", "settings", settings),
+        developers = item("/developers", "developers", developers),
     )
 }
 
 pub fn home_page() -> String {
-    layout(
+    home_page_lang("en")
+}
+
+pub fn home_page_lang(lang: &str) -> String {
+    let (start, end) = crate::config::academic_year_range(None);
+    let start = start.to_string();
+    let end = end.to_string();
+    if lang == "vi" {
+        return layout_lang(
+            "Phenikaa Calendar Exporter",
+            "home",
+            &format!(
+                r#"<main>
+<section class="export-shell">
+<div class="export-copy">
+<h1>Lịch học Phenikaa,<br><em>trên mọi ứng dụng lịch</em></h1>
+<p class="hero-lede">Xuất lịch học và lịch thi thành .ics, .xlsx và .json. Đồng bộ Google Calendar là tùy chọn. Mật khẩu không được lưu.</p>
+<div class="action-row"><a class="button button--primary" href="/dashboard">Bảng điều khiển</a><a class="button button--quiet" href="/about">Cách hoạt động</a></div>
+</div>
+<section class="setup-card" aria-label="Xuất nhanh">
+<h2>Xuất nhanh</h2>
+<form method="post" action="/export" class="export-form">
+<label>User ID <input name="user_id" autocomplete="off" required></label>
+<label>Token JWT <input type="password" name="token_jwt" autocomplete="off" required></label>
+<div class="date-row"><label>Từ ngày <input required type="date" name="range_start" value="{start}"></label><label>Đến ngày <input required type="date" name="range_end" value="{end}"></label></div>
+<label>Định dạng <select name="format"><option value="ics">.ics (Lịch)</option><option value="xlsx">.xlsx (Excel)</option><option value="json">.json (JSON)</option></select></label>
+<button class="button button--primary" type="submit">Tải xuống</button>
+</form>
+</section>
+</section>
+<section class="feature-grid" aria-label="Cách hoạt động">
+<article><span class="step">01</span><h2>Dùng phiên hiện tại</h2><p>Nhập userId và tokenJWT từ cổng sinh viên. Mật khẩu không được yêu cầu hay lưu trữ.</p></article>
+<article><span class="step">02</span><h2>Chọn khoảng ngày</h2><p>Chọn từ một tuần đến cả năm học.</p></article>
+<article><span class="step">03</span><h2>Tải tệp lịch</h2><p>Tải trực tiếp .ics, .xlsx hoặc .json mà không cần đăng nhập hay kết nối Google.</p></article>
+</section>
+</main>"#
+            ),
+            "vi",
+        );
+    }
+    layout_lang(
         "Phenikaa Calendar Exporter",
         "home",
-        r#"<main>
+        &format!(
+            r#"<main>
 <section class="export-shell">
 <div class="export-copy">
 <h1>Your Phenikaa timetable,<br><em>in every calendar app</em></h1>
 <p class="hero-lede">Export classes and exams as .ics, .xlsx and .json. Google Calendar sync is optional. Your password is never stored.</p>
 <div class="action-row"><a class="button button--primary" href="/dashboard">Dashboard</a><a class="button button--quiet" href="/about">How it works</a><a class="button button--quiet" href="/api/v1/health">API health</a></div>
 </div>
-<div class="calendar-mark" aria-hidden="true"><span>AUG</span><strong>24</strong><small>06:45 · Machine learning</small></div>
+<section class="setup-card" aria-label="Quick export">
+<h2>Quick export</h2>
+<form method="post" action="/export" class="export-form">
+<label>User ID <input name="user_id" autocomplete="off" required></label>
+<label>Token JWT <input type="password" name="token_jwt" autocomplete="off" required></label>
+<div class="date-row"><label>From <input required type="date" name="range_start" value="{start}"></label><label>To <input required type="date" name="range_end" value="{end}"></label></div>
+<label>Format <select name="format"><option value="ics">.ics (Calendar)</option><option value="xlsx">.xlsx (Excel)</option><option value="json">.json (JSON)</option></select></label>
+<button class="button button--primary" type="submit">Download</button>
+</form>
+</section>
 </section>
 <section class="feature-grid" aria-label="How it works">
-<article><span class="step">01</span><h2>Use your session</h2><p>Bring a saved authenticated page or provide your current portal token manually. Your password is never requested.</p></article>
+<article><span class="step">01</span><h2>Use your session</h2><p>Provide your current portal userId and tokenJWT. Your password is never requested or stored.</p></article>
 <article><span class="step">02</span><h2>Choose your range</h2><p>Select the dates you need, from a single week to the full academic year.</p></article>
-<article><span class="step">03</span><h2>Keep the files</h2><p>Download ICS, XLSX, and JSON together. The one-shot export does not connect to Google or start synchronization.</p></article>
+<article><span class="step">03</span><h2>Keep the files</h2><p>Download ICS, XLSX, or JSON directly. The one-shot export does not connect to Google or start synchronization.</p></article>
 </section>
-</main>"#,
+</main>"#
+        ),
+        "en",
     )
 }
 
 pub fn about_page() -> String {
-    layout(
+    about_page_lang("en")
+}
+
+pub fn about_page_lang(lang: &str) -> String {
+    if lang == "vi" {
+        return layout_lang(
+            "Giới thiệu",
+            "about",
+            r#"<main>
+<section class="landing-hero"><div><h1>Lịch học của bạn, dễ mang theo.</h1><p class="hero-lede">Phenikaa Calendar Exporter chuyển lịch học và lịch thi thành các file ICS, XLSX và JSON để bạn dùng ở nơi mình muốn.</p></div></section>
+<section class="feature-grid" aria-label="Về công cụ">
+<article><h2>Xuất nhanh</h2><p>Không cần tài khoản. Dùng userId và tokenJWT. Thông tin không được lưu.</p></article>
+<article><h2>Bảng điều khiển</h2><p>Đăng nhập để giữ phiên Phenikaa, tự động đồng bộ và kết nối Google Calendar.</p></article>
+<article><h2>Riêng tư</h2><p><a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></p></article>
+</section>
+</main>"#,
+            "vi",
+        );
+    }
+    layout_lang(
         "About",
         "about",
         r#"<main>
@@ -71,19 +162,28 @@ pub fn about_page() -> String {
 <article><h2>Privacy</h2><p><a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></p></article>
 </section>
 </main>"#,
+        "en",
     )
 }
 
 pub fn privacy_page() -> String {
+    privacy_page_lang("en")
+}
+
+pub fn privacy_page_lang(lang: &str) -> String {
     let contact = esc(&policy_contact());
     let body = PRIVACY_BODY.replace("CONTACT_PLACEHOLDER", &contact);
-    layout("Privacy Policy", "", &body)
+    layout_lang("Privacy Policy", "", &body, lang)
 }
 
 pub fn terms_page() -> String {
+    terms_page_lang("en")
+}
+
+pub fn terms_page_lang(lang: &str) -> String {
     let contact = esc(&policy_contact());
     let body = TERMS_BODY.replace("CONTACT_PLACEHOLDER", &contact);
-    layout("Terms of Service", "", &body)
+    layout_lang("Terms of Service", "", &body, lang)
 }
 
 const PRIVACY_BODY: &str = r#"<main><section>
