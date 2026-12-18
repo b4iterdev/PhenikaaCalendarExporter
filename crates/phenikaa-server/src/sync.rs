@@ -27,11 +27,13 @@ pub fn latest_daily_sync_slot(now_utc: DateTime<Utc>) -> DateTime<Utc> {
 use phenikaa_core::{fetch_calendar, generate_ics, generate_xlsx_bytes, CalendarEvent, EduOneSession};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio::time::Instant;
+
+const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 
 static SYNC_JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -135,6 +137,31 @@ struct QueuedSyncJob {
     session_id: String,
     #[allow(dead_code)]
     reason: SyncReason,
+    attempts: u32,
+}
+
+struct InFlightGuard {
+    queue: Arc<Mutex<SyncQueueState>>,
+    armed: bool,
+}
+
+impl InFlightGuard {
+    fn new(queue: Arc<Mutex<SyncQueueState>>) -> Self {
+        Self { queue, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -194,8 +221,10 @@ impl SyncEngine {
         session_id: &str,
         reason: SyncReason,
     ) -> EnqueueOutcome {
-        let mut state = self.queue.lock().await;
-        if state.in_flight.as_deref() == Some(session_id) {
+        let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if state.in_flight.as_deref() == Some(session_id)
+            && matches!(reason, SyncReason::Manual | SyncReason::Scheduled)
+        {
             return EnqueueOutcome::AlreadyRunning;
         }
         if let Some(pos) = state
@@ -223,6 +252,7 @@ impl SyncEngine {
         state.pending.push_back(QueuedSyncJob {
             session_id: session_id.to_string(),
             reason,
+            attempts: 0,
         });
         let position = state.pending.len();
         drop(state);
@@ -231,7 +261,7 @@ impl SyncEngine {
     }
 
     pub async fn queue_snapshot(&self) -> QueueSnapshot {
-        let state = self.queue.lock().await;
+        let state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let paused_for_secs = state.backoff_until.and_then(|until| {
             if until > now {
@@ -283,8 +313,8 @@ impl SyncEngine {
     }
 
     pub async fn process_next_queued(&self) -> Option<SyncResult> {
-        let job = {
-            let mut state = self.queue.lock().await;
+        let mut job = {
+            let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if state.in_flight.is_some() {
                 return None;
             }
@@ -299,17 +329,14 @@ impl SyncEngine {
             job
         };
 
+        // RAII guard ensures `in_flight` is cleared even if this future is cancelled or panics.
+        let mut guard = InFlightGuard::new(self.queue.clone());
+
         let session = match self.database.get_session_by_id(&job.session_id).await {
             Ok(Some(s)) => s,
-            Ok(None) => {
-                let mut state = self.queue.lock().await;
-                state.in_flight = None;
-                return None;
-            }
+            Ok(None) => return None,
             Err(e) => {
                 tracing::error!("failed to load queued session {}: {e}", job.session_id);
-                let mut state = self.queue.lock().await;
-                state.in_flight = None;
                 return None;
             }
         };
@@ -317,8 +344,9 @@ impl SyncEngine {
         let res = self.sync_session(&session).await;
 
         {
-            let mut state = self.queue.lock().await;
+            let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             state.in_flight = None;
+            guard.disarm();
             if res.rate_limited {
                 state.consecutive_rate_limits = state.consecutive_rate_limits.saturating_add(1);
                 let shift = state.consecutive_rate_limits.saturating_sub(1).min(6);
@@ -327,9 +355,17 @@ impl SyncEngine {
                     .sync_backoff_base_secs
                     .saturating_mul(1u64 << shift)
                     .min(self.config.sync_backoff_max_secs);
-                let pause_secs = res.retry_after_secs.unwrap_or(0).max(exp_secs).max(1);
-                state.backoff_until = Some(Instant::now() + Duration::from_secs(pause_secs));
-                if !state.pending.iter().any(|j| j.session_id == job.session_id) {
+                let capped_retry_after = res
+                    .retry_after_secs
+                    .unwrap_or(0)
+                    .min(self.config.sync_backoff_max_secs);
+                let pause_secs = capped_retry_after.max(exp_secs).max(1);
+                state.backoff_until = Instant::now().checked_add(Duration::from_secs(pause_secs));
+                job.attempts = job.attempts.saturating_add(1);
+                if job.attempts < MAX_RATE_LIMIT_RETRIES
+                    && state.pending.len() < self.config.sync_max_queue_size
+                    && !state.pending.iter().any(|j| j.session_id == job.session_id)
+                {
                     state.pending.push_back(job);
                 }
                 tracing::warn!(
@@ -341,7 +377,13 @@ impl SyncEngine {
                     state.consecutive_rate_limits = 0;
                     state.backoff_until = None;
                 }
-                state.last_completed.insert(job.session_id, Instant::now());
+                if self.config.sync_cooldown_secs > 0 {
+                    let cooldown = Duration::from_secs(self.config.sync_cooldown_secs);
+                    state
+                        .last_completed
+                        .retain(|_, ts| ts.elapsed() < cooldown);
+                    state.last_completed.insert(job.session_id, Instant::now());
+                }
             }
         }
 

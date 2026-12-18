@@ -779,3 +779,118 @@ async fn test_trigger_sync_api_returns_queue_status_and_cooldown_429() {
     assert_eq!(res3.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(res3.headers().contains_key("retry-after"));
 }
+
+#[tokio::test]
+async fn test_retry_after_overflow_is_capped_and_retries_bounded() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = httpmock::MockServer::start();
+    let _m429 = server.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/v1/student-academics/timetables/calendar-events");
+        then.status(429)
+            .header("Retry-After", "18446744073709551615")
+            .body("Rate limit exceeded");
+    });
+
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.sync_min_delay_ms = 0;
+    config.sync_jitter_ms = 0;
+    config.sync_cooldown_secs = 0;
+    config.sync_backoff_base_secs = 1;
+    config.sync_backoff_max_secs = 5;
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let user = database.get_or_create_user("cap-u", "Cap").await.unwrap();
+    database
+        .create_session("cap-s", user.id, "Cap", None, None, 24.0)
+        .await
+        .unwrap();
+    let enc = vault.encrypt("tok-cap");
+    database
+        .update_session_credentials("cap-s", "p-cap", &enc, "fp-cap")
+        .await
+        .unwrap();
+
+    let engine = Arc::new(
+        SyncEngine::new(config, database, vault, None)
+            .with_eduone_base_url(Some(server.base_url())),
+    );
+    engine.request_sync("cap-s").await;
+
+    // Must not panic on u64::MAX Retry-After, and must cap pause to sync_backoff_max_secs (5s)
+    let res = engine.process_next_queued().await.unwrap();
+    assert!(res.rate_limited);
+    let snap = engine.queue_snapshot().await;
+    assert!(snap.paused_for_secs.unwrap_or(0) <= 5);
+}
+
+#[tokio::test]
+async fn test_in_flight_dedup_login_followup_and_cancel_drop_safety() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = httpmock::MockServer::start();
+    let _slow = server.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/v1/student-academics/timetables/calendar-events");
+        then.status(200)
+            .delay(std::time::Duration::from_millis(250))
+            .header("content-type", "application/json")
+            .body(r#"{"success":true,"data":{"data":[]}}"#);
+    });
+
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.sync_min_delay_ms = 0;
+    config.sync_jitter_ms = 0;
+    config.sync_cooldown_secs = 0;
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let user = database.get_or_create_user("if-u", "IF").await.unwrap();
+    database
+        .create_session("if-s", user.id, "IF", None, None, 24.0)
+        .await
+        .unwrap();
+    let enc = vault.encrypt("tok-if");
+    database
+        .update_session_credentials("if-s", "p-if", &enc, "fp-if")
+        .await
+        .unwrap();
+
+    let engine = Arc::new(
+        SyncEngine::new(config, database, vault, None)
+            .with_eduone_base_url(Some(server.base_url())),
+    );
+    engine.request_sync("if-s").await;
+
+    // Start processing in a spawned task and cancel it mid-flight to verify Drop guard
+    let eng_clone = engine.clone();
+    let handle = tokio::spawn(async move { eng_clone.process_next_queued().await });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    // While in_flight: Manual returns AlreadyRunning, Login queues a follow-up!
+    assert_eq!(
+        engine.request_sync("if-s").await,
+        phenikaa_server::sync::EnqueueOutcome::AlreadyRunning
+    );
+    assert_eq!(
+        engine
+            .request_sync_with_reason("if-s", phenikaa_server::sync::SyncReason::Login)
+            .await,
+        phenikaa_server::sync::EnqueueOutcome::Queued { position: 1 }
+    );
+
+    // Abort mid-flight task -> Drop guard must clear in_flight
+    handle.abort();
+    let _ = handle.await;
+    assert_eq!(engine.queue_snapshot().await.in_flight, None);
+
+    // Follow-up job can now be processed cleanly
+    let res = engine.process_next_queued().await.unwrap();
+    assert!(res.ok);
+}

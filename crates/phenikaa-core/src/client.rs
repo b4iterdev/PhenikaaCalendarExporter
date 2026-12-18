@@ -22,8 +22,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-static LAST_REQUEST_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
-static RATE_LIMIT_MUTEX: Mutex<()> = Mutex::const_new(());
+static RATE_LIMIT_MUTEX: Mutex<Option<tokio::time::Instant>> = Mutex::const_new(None);
 static OUTBOUND_MIN_INTERVAL_MS: AtomicU64 = AtomicU64::new(2000);
 static OUTBOUND_JITTER_MS: AtomicU64 = AtomicU64::new(500);
 static JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -90,25 +89,20 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
 }
 
 pub async fn wait_for_outbound_slot() {
-    let _guard = RATE_LIMIT_MUTEX.lock().await;
+    let mut last_guard = RATE_LIMIT_MUTEX.lock().await;
     let min_interval_ms = OUTBOUND_MIN_INTERVAL_MS.load(Ordering::SeqCst);
     let jitter_ms = OUTBOUND_JITTER_MS.load(Ordering::SeqCst);
-    let required_gap = min_interval_ms.saturating_add(compute_jitter_ms(jitter_ms));
+    let required_gap = Duration::from_millis(min_interval_ms.saturating_add(compute_jitter_ms(jitter_ms)));
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    let last = LAST_REQUEST_TIMESTAMP.load(Ordering::SeqCst);
-    if required_gap > 0 && last > 0 && now < last.saturating_add(required_gap) {
-        let sleep_ms = last.saturating_add(required_gap) - now;
-        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+    if !required_gap.is_zero() {
+        if let Some(last) = *last_guard {
+            let elapsed = last.elapsed();
+            if elapsed < required_gap {
+                tokio::time::sleep(required_gap - elapsed).await;
+            }
+        }
     }
-    let after_now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    LAST_REQUEST_TIMESTAMP.store(after_now, Ordering::SeqCst);
+    *last_guard = Some(tokio::time::Instant::now());
 }
 
 fn eduone_headers(session: Option<&EduOneSession>) -> Result<HeaderMap, ClientError> {
@@ -723,7 +717,17 @@ pub async fn fetch_student_profile(
     let profile_url = format!("{base}{PROFILE_INFOS_API_PATH}");
     wait_for_outbound_slot().await;
     if let Ok(resp) = client.get(&profile_url).send().await {
-        if resp.status().is_success() {
+        let status = resp.status();
+        if matches!(status.as_u16(), 403 | 429 | 503) {
+            let retry_after_secs = parse_retry_after(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::RateLimited {
+                status: status.as_u16(),
+                retry_after_secs,
+                body,
+            });
+        }
+        if status.is_success() {
             apply_rotated_tokens(resp.headers(), session);
             if let Ok(val) = resp.json::<serde_json::Value>().await {
                 if let Some(id) = val
@@ -743,7 +747,17 @@ pub async fn fetch_student_profile(
     let me_url = format!("{base}{USERS_ME_API_PATH}");
     wait_for_outbound_slot().await;
     if let Ok(resp) = client.get(&me_url).send().await {
-        if resp.status().is_success() {
+        let status = resp.status();
+        if matches!(status.as_u16(), 403 | 429 | 503) {
+            let retry_after_secs = parse_retry_after(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::RateLimited {
+                status: status.as_u16(),
+                retry_after_secs,
+                body,
+            });
+        }
+        if status.is_success() {
             apply_rotated_tokens(resp.headers(), session);
             if let Ok(val) = resp.json::<serde_json::Value>().await {
                 if let Some(id) = val
@@ -844,7 +858,11 @@ pub async fn login_with_credentials(
         refresh_token,
         ..Default::default()
     };
-    let _ = fetch_student_profile(&mut session, base_url, timeout).await;
+    if let Err(err @ ClientError::RateLimited { .. }) =
+        fetch_student_profile(&mut session, base_url, timeout).await
+    {
+        return Err(err);
+    }
     Ok(session)
 }
 

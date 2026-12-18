@@ -322,3 +322,36 @@ async fn test_fetch_calendar_treats_403_waf_block_as_rate_limited() {
         phenikaa_core::ClientError::RateLimited { status: 403, .. }
     ));
 }
+
+#[tokio::test]
+async fn test_fetch_student_profile_fails_fast_on_429() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = MockServer::start();
+
+    let profile_429 = server.mock(|when, then| {
+        when.method(GET).path(PROFILE_INFOS_API_PATH);
+        then.status(429)
+            .header("Retry-After", "15")
+            .body("Too Many Requests");
+    });
+    let users_me = server.mock(|when, then| {
+        when.method(GET).path(phenikaa_core::USERS_ME_API_PATH);
+        then.status(200).body(r#"{"success":true,"data":{"id":"u1"}}"#);
+    });
+
+    let mut session = EduOneSession::new("tok-1");
+    let err = phenikaa_core::fetch_student_profile(&mut session, Some(&server.base_url()), None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        phenikaa_core::ClientError::RateLimited {
+            status: 429,
+            retry_after_secs: Some(15),
+            ..
+        }
+    ));
+    assert_eq!(profile_429.hits(), 1);
+    assert_eq!(users_me.hits(), 0);
+}
