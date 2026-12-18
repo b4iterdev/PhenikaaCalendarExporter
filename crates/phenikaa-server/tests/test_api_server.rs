@@ -479,3 +479,155 @@ async fn test_sync_updates_last_sync_at_and_single_sync_run_row() {
     assert!(updated.last_sync_error.is_some());
     assert_eq!(updated.status, "needs_human");
 }
+
+#[tokio::test]
+async fn test_sync_queue_serializes_multiple_sessions_fifo() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = httpmock::MockServer::start();
+    let _cal = server.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/v1/student-academics/timetables/calendar-events");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"success":true,"data":{"data":[]}}"#);
+    });
+
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.sync_min_delay_ms = 0;
+    config.sync_jitter_ms = 0;
+    config.sync_cooldown_secs = 0;
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+
+    for idx in 1..=3 {
+        let user = database
+            .get_or_create_user(&format!("u-{idx}"), &format!("User {idx}"))
+            .await
+            .unwrap();
+        let sid = format!("s-{idx}");
+        database
+            .create_session(&sid, user.id, "Sem", None, None, 24.0)
+            .await
+            .unwrap();
+        let enc = vault.encrypt(&format!("tok-{idx}"));
+        database
+            .update_session_credentials(&sid, &format!("p-{idx}"), &enc, &format!("fp-{idx}"))
+            .await
+            .unwrap();
+    }
+
+    let engine = Arc::new(
+        SyncEngine::new(config, database.clone(), vault, None)
+            .with_eduone_base_url(Some(server.base_url())),
+    );
+
+    let enqueued = engine.enqueue_due_sessions().await;
+    assert_eq!(enqueued, 3);
+    assert_eq!(engine.queue_snapshot().await.depth, 3);
+
+    // Drain one job at a time (strictly serialized FIFO)
+    for expected_remaining in [2, 1, 0] {
+        let res = engine.process_next_queued().await.expect("expected job");
+        assert!(res.ok);
+        assert_eq!(engine.queue_snapshot().await.depth, expected_remaining);
+    }
+    assert!(engine.process_next_queued().await.is_none());
+}
+
+#[tokio::test]
+async fn test_sync_queue_deduplicates_queued_and_in_flight_sessions() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.sync_cooldown_secs = 0;
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let engine = Arc::new(SyncEngine::new(config, database, vault, None));
+
+    assert_eq!(
+        engine.request_sync("sess-a").await,
+        phenikaa_server::sync::EnqueueOutcome::Queued { position: 1 }
+    );
+    assert_eq!(
+        engine.request_sync("sess-a").await,
+        phenikaa_server::sync::EnqueueOutcome::AlreadyQueued { position: 1 }
+    );
+    assert_eq!(
+        engine.request_sync("sess-b").await,
+        phenikaa_server::sync::EnqueueOutcome::Queued { position: 2 }
+    );
+    assert_eq!(engine.queue_snapshot().await.depth, 2);
+}
+
+#[tokio::test]
+async fn test_sync_queue_enforces_cooldown_and_max_size() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = httpmock::MockServer::start();
+    let _cal = server.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/v1/student-academics/timetables/calendar-events");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"success":true,"data":{"data":[]}}"#);
+    });
+
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.sync_min_delay_ms = 0;
+    config.sync_jitter_ms = 0;
+    config.sync_cooldown_secs = 120;
+    config.sync_max_queue_size = 2;
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let user = database.get_or_create_user("cd-user", "CD").await.unwrap();
+    database
+        .create_session("cd-1", user.id, "CD", None, None, 24.0)
+        .await
+        .unwrap();
+    let enc = vault.encrypt("tok-cd");
+    database
+        .update_session_credentials("cd-1", "p-cd", &enc, "fp-cd")
+        .await
+        .unwrap();
+
+    let engine = Arc::new(
+        SyncEngine::new(config, database, vault, None)
+            .with_eduone_base_url(Some(server.base_url())),
+    );
+
+    assert_eq!(
+        engine.request_sync("cd-1").await,
+        phenikaa_server::sync::EnqueueOutcome::Queued { position: 1 }
+    );
+    let res = engine.process_next_queued().await.unwrap();
+    assert!(res.ok);
+
+    // Immediate manual re-trigger hits cooldown
+    assert!(matches!(
+        engine.request_sync("cd-1").await,
+        phenikaa_server::sync::EnqueueOutcome::Cooldown { retry_after_secs } if retry_after_secs > 0
+    ));
+
+    // Max queue size = 2 enforced
+    assert_eq!(
+        engine.request_sync("other-1").await,
+        phenikaa_server::sync::EnqueueOutcome::Queued { position: 1 }
+    );
+    assert_eq!(
+        engine.request_sync("other-2").await,
+        phenikaa_server::sync::EnqueueOutcome::Queued { position: 2 }
+    );
+    assert_eq!(
+        engine.request_sync("other-3").await,
+        phenikaa_server::sync::EnqueueOutcome::QueueFull
+    );
+}

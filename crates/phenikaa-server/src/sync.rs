@@ -25,10 +25,28 @@ pub fn latest_daily_sync_slot(now_utc: DateTime<Utc>) -> DateTime<Utc> {
     slot.with_timezone(&Utc)
 }
 use phenikaa_core::{fetch_calendar, generate_ics, generate_xlsx_bytes, CalendarEvent, EduOneSession};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
+
+static SYNC_JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn compute_sync_jitter_ms(max_jitter_ms: u64) -> u64 {
+    if max_jitter_ms == 0 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SYNC_JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos ^ seq.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    mixed % (max_jitter_ms + 1)
+}
 
 #[derive(Error, Debug)]
 pub enum SyncError {
@@ -86,14 +104,56 @@ pub fn decode_eduone_credentials(decrypted: &str, profile_id: Option<&str>) -> E
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncReason {
+    Manual,
+    Scheduled,
+    Login,
+    OAuthCallback,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    Queued { position: usize },
+    AlreadyQueued { position: usize },
+    AlreadyRunning,
+    Cooldown { retry_after_secs: u64 },
+    QueueFull,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueSnapshot {
+    pub depth: usize,
+    pub in_flight: Option<String>,
+    pub paused_for_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct QueuedSyncJob {
+    session_id: String,
+    #[allow(dead_code)]
+    reason: SyncReason,
+}
+
+#[derive(Default)]
+struct SyncQueueState {
+    pending: VecDeque<QueuedSyncJob>,
+    in_flight: Option<String>,
+    last_completed: HashMap<String, Instant>,
+    backoff_until: Option<Instant>,
+    #[allow(dead_code)]
+    consecutive_rate_limits: u32,
+}
+
 #[derive(Clone)]
 pub struct SyncEngine {
     config: ServerConfig,
     database: Database,
     vault: TokenVault,
     google_service: Option<GoogleCalendarService>,
+    eduone_base_url: Option<String>,
     wake_notify: Arc<Notify>,
-    forced_queue: Arc<Mutex<Vec<String>>>,
+    queue: Arc<Mutex<SyncQueueState>>,
 }
 
 impl SyncEngine {
@@ -108,62 +168,97 @@ impl SyncEngine {
             database,
             vault,
             google_service,
+            eduone_base_url: None,
             wake_notify: Arc::new(Notify::new()),
-            forced_queue: Arc::new(Mutex::new(Vec::new())),
+            queue: Arc::new(Mutex::new(SyncQueueState::default())),
         }
+    }
+
+    pub fn with_eduone_base_url(mut self, base_url: Option<String>) -> Self {
+        self.eduone_base_url = base_url;
+        self
     }
 
     pub fn vault(&self) -> &TokenVault {
         &self.vault
     }
 
-    pub async fn request_sync(&self, session_id: &str) {
-        let mut queue = self.forced_queue.lock().await;
-        if !queue.contains(&session_id.to_string()) {
-            queue.push(session_id.to_string());
-        }
-        self.wake_notify.notify_one();
+    pub async fn request_sync(&self, session_id: &str) -> EnqueueOutcome {
+        self.request_sync_with_reason(session_id, SyncReason::Manual)
+            .await
     }
 
-    pub fn start_worker(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        self.sync_due().await;
-                    }
-                    _ = self.wake_notify.notified() => {
-                        self.sync_due().await;
-                    }
+    pub async fn request_sync_with_reason(
+        &self,
+        session_id: &str,
+        reason: SyncReason,
+    ) -> EnqueueOutcome {
+        let mut state = self.queue.lock().await;
+        if state.in_flight.as_deref() == Some(session_id) {
+            return EnqueueOutcome::AlreadyRunning;
+        }
+        if let Some(pos) = state
+            .pending
+            .iter()
+            .position(|j| j.session_id == session_id)
+        {
+            return EnqueueOutcome::AlreadyQueued { position: pos + 1 };
+        }
+        if reason == SyncReason::Manual && self.config.sync_cooldown_secs > 0 {
+            if let Some(completed_at) = state.last_completed.get(session_id) {
+                let elapsed = completed_at.elapsed();
+                let cooldown = Duration::from_secs(self.config.sync_cooldown_secs);
+                if elapsed < cooldown {
+                    let remaining = (cooldown - elapsed).as_secs().max(1);
+                    return EnqueueOutcome::Cooldown {
+                        retry_after_secs: remaining,
+                    };
                 }
             }
-        })
+        }
+        if state.pending.len() >= self.config.sync_max_queue_size {
+            return EnqueueOutcome::QueueFull;
+        }
+        state.pending.push_back(QueuedSyncJob {
+            session_id: session_id.to_string(),
+            reason,
+        });
+        let position = state.pending.len();
+        drop(state);
+        self.wake_notify.notify_one();
+        EnqueueOutcome::Queued { position }
     }
 
-    pub async fn sync_due(&self) -> Vec<SyncResult> {
-        let forced = {
-            let mut q = self.forced_queue.lock().await;
-            let list = q.clone();
-            q.clear();
-            list
-        };
+    pub async fn queue_snapshot(&self) -> QueueSnapshot {
+        let state = self.queue.lock().await;
+        let now = Instant::now();
+        let paused_for_secs = state.backoff_until.and_then(|until| {
+            if until > now {
+                Some((until - now).as_secs().max(1))
+            } else {
+                None
+            }
+        });
+        QueueSnapshot {
+            depth: state.pending.len(),
+            in_flight: state.in_flight.clone(),
+            paused_for_secs,
+        }
+    }
 
+    pub async fn enqueue_due_sessions(&self) -> usize {
         let sessions = match self.database.list_due_sessions().await {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!("failed to list due sessions: {e}");
-                return Vec::new();
+                return 0;
             }
         };
 
-        let now = Utc::now();
-        let latest_slot = latest_daily_sync_slot(now);
-        let mut results = Vec::new();
+        let latest_slot = latest_daily_sync_slot(Utc::now());
+        let mut enqueued = 0;
 
         for session in sessions {
-            let is_forced = forced.contains(&session.id);
-
             let is_due = match &session.last_sync_at {
                 None => true,
                 Some(ts) => match DateTime::parse_from_rfc3339(ts) {
@@ -172,12 +267,119 @@ impl SyncEngine {
                 },
             };
 
-            if is_forced || is_due {
-                let res = self.sync_session(&session).await;
-                results.push(res);
+            if is_due
+                && matches!(
+                    self.request_sync_with_reason(&session.id, SyncReason::Scheduled)
+                        .await,
+                    EnqueueOutcome::Queued { .. }
+                )
+            {
+                enqueued += 1;
             }
         }
 
+        enqueued
+    }
+
+    pub async fn process_next_queued(&self) -> Option<SyncResult> {
+        let job = {
+            let mut state = self.queue.lock().await;
+            if state.in_flight.is_some() {
+                return None;
+            }
+            if let Some(until) = state.backoff_until {
+                if until > Instant::now() {
+                    return None;
+                }
+                state.backoff_until = None;
+            }
+            let job = state.pending.pop_front()?;
+            state.in_flight = Some(job.session_id.clone());
+            job
+        };
+
+        let session = match self.database.get_session_by_id(&job.session_id).await {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                let mut state = self.queue.lock().await;
+                state.in_flight = None;
+                return None;
+            }
+            Err(e) => {
+                tracing::error!("failed to load queued session {}: {e}", job.session_id);
+                let mut state = self.queue.lock().await;
+                state.in_flight = None;
+                return None;
+            }
+        };
+
+        let res = self.sync_session(&session).await;
+
+        {
+            let mut state = self.queue.lock().await;
+            state.in_flight = None;
+            state.last_completed.insert(job.session_id, Instant::now());
+        }
+
+        Some(res)
+    }
+
+    pub fn start_worker(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                let snap = self.queue_snapshot().await;
+                if let Some(pause_secs) = snap.paused_for_secs {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(pause_secs)) => {}
+                        _ = interval.tick() => {
+                            self.enqueue_due_sessions().await;
+                        }
+                    }
+                    continue;
+                }
+
+                if snap.depth > 0 {
+                    let _ = self.process_next_queued().await;
+                    let remaining = self.queue_snapshot().await;
+                    if remaining.depth > 0 && remaining.paused_for_secs.is_none() {
+                        let delay_ms = self
+                            .config
+                            .sync_min_delay_ms
+                            .saturating_add(compute_sync_jitter_ms(self.config.sync_jitter_ms));
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                    }
+                    continue;
+                }
+
+                tokio::select! {
+                    _ = interval.tick() => {
+                        self.enqueue_due_sessions().await;
+                    }
+                    _ = self.wake_notify.notified() => {}
+                }
+            }
+        })
+    }
+
+    pub async fn sync_due(&self) -> Vec<SyncResult> {
+        self.enqueue_due_sessions().await;
+        let mut results = Vec::new();
+        while let Some(res) = self.process_next_queued().await {
+            results.push(res);
+            let remaining = self.queue_snapshot().await;
+            if remaining.depth > 0 && remaining.paused_for_secs.is_none() {
+                let delay_ms = self
+                    .config
+                    .sync_min_delay_ms
+                    .saturating_add(compute_sync_jitter_ms(self.config.sync_jitter_ms));
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
         results
     }
 
@@ -290,7 +492,8 @@ impl SyncEngine {
             None => default_end,
         };
 
-        let (events, refreshed) = fetch_calendar(&mut eduone, start, end, None, None).await?;
+        let (events, refreshed) =
+            fetch_calendar(&mut eduone, start, end, self.eduone_base_url.as_deref(), None).await?;
 
         if refreshed {
             let stored = encode_eduone_credentials(&eduone)?;
