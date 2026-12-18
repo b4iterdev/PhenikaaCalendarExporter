@@ -7,6 +7,12 @@ pub const DEFAULT_STATE_DIR: &str = "server-state";
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8416;
 pub const DEFAULT_SYNC_INTERVAL_HOURS: f64 = 24.0;
+pub const DEFAULT_SYNC_MIN_DELAY_MS: u64 = 3_000;
+pub const DEFAULT_SYNC_JITTER_MS: u64 = 2_000;
+pub const DEFAULT_SYNC_COOLDOWN_SECS: u64 = 60;
+pub const DEFAULT_SYNC_MAX_QUEUE_SIZE: usize = 500;
+pub const DEFAULT_SYNC_BACKOFF_BASE_SECS: u64 = 60;
+pub const DEFAULT_SYNC_BACKOFF_MAX_SECS: u64 = 900;
 pub const DEFAULT_RANGE_START_MONTH: u32 = 8;
 pub const DEFAULT_RANGE_START_DAY: u32 = 1;
 
@@ -30,6 +36,12 @@ pub struct ServerConfig {
     pub port: u16,
     pub base_url: String,
     pub sync_interval_hours: f64,
+    pub sync_min_delay_ms: u64,
+    pub sync_jitter_ms: u64,
+    pub sync_cooldown_secs: u64,
+    pub sync_max_queue_size: usize,
+    pub sync_backoff_base_secs: u64,
+    pub sync_backoff_max_secs: u64,
     pub encryption_key: String,
     pub auth_mode: String,
     pub oidc_issuer: String,
@@ -50,6 +62,12 @@ impl std::fmt::Debug for ServerConfig {
             .field("port", &self.port)
             .field("base_url", &self.base_url)
             .field("sync_interval_hours", &self.sync_interval_hours)
+            .field("sync_min_delay_ms", &self.sync_min_delay_ms)
+            .field("sync_jitter_ms", &self.sync_jitter_ms)
+            .field("sync_cooldown_secs", &self.sync_cooldown_secs)
+            .field("sync_max_queue_size", &self.sync_max_queue_size)
+            .field("sync_backoff_base_secs", &self.sync_backoff_base_secs)
+            .field("sync_backoff_max_secs", &self.sync_backoff_max_secs)
             .field(
                 "encryption_key",
                 if self.encryption_key.is_empty() { &"" } else { &"[REDACTED]" },
@@ -94,6 +112,32 @@ impl ServerConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(DEFAULT_SYNC_INTERVAL_HOURS);
+        let sync_min_delay_ms = env::var("PHENIKAA_SYNC_MIN_DELAY_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SYNC_MIN_DELAY_MS);
+        let sync_jitter_ms = env::var("PHENIKAA_SYNC_JITTER_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SYNC_JITTER_MS);
+        let sync_cooldown_secs = env::var("PHENIKAA_SYNC_COOLDOWN_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SYNC_COOLDOWN_SECS);
+        let sync_max_queue_size = env::var("PHENIKAA_SYNC_MAX_QUEUE_SIZE")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_SYNC_MAX_QUEUE_SIZE)
+            .max(1);
+        let sync_backoff_base_secs = env::var("PHENIKAA_SYNC_BACKOFF_BASE_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SYNC_BACKOFF_BASE_SECS);
+        let sync_backoff_max_secs = env::var("PHENIKAA_SYNC_BACKOFF_MAX_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SYNC_BACKOFF_MAX_SECS)
+            .max(sync_backoff_base_secs);
         let encryption_key = env::var("PHENIKAA_SERVER_KEY").unwrap_or_default();
         let auth_mode = env::var("PHENIKAA_SERVER_AUTH").unwrap_or_else(|_| "oidc".to_string());
         let oidc_issuer = env::var("PHENIKAA_OIDC_ISSUER").unwrap_or_default();
@@ -118,6 +162,12 @@ impl ServerConfig {
             port,
             base_url,
             sync_interval_hours,
+            sync_min_delay_ms,
+            sync_jitter_ms,
+            sync_cooldown_secs,
+            sync_max_queue_size,
+            sync_backoff_base_secs,
+            sync_backoff_max_secs,
             encryption_key,
             auth_mode,
             oidc_issuer,
@@ -153,5 +203,21 @@ impl ServerConfig {
         !self.google_client_id.is_empty()
             && !self.google_client_secret.is_empty()
             && !self.google_redirect_uri.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_queue_pacing_config() {
+        let cfg = ServerConfig::from_env();
+        assert_eq!(cfg.sync_min_delay_ms, DEFAULT_SYNC_MIN_DELAY_MS);
+        assert_eq!(cfg.sync_jitter_ms, DEFAULT_SYNC_JITTER_MS);
+        assert_eq!(cfg.sync_cooldown_secs, DEFAULT_SYNC_COOLDOWN_SECS);
+        assert_eq!(cfg.sync_max_queue_size, DEFAULT_SYNC_MAX_QUEUE_SIZE);
+        assert_eq!(cfg.sync_backoff_base_secs, DEFAULT_SYNC_BACKOFF_BASE_SECS);
+        assert_eq!(cfg.sync_backoff_max_secs, DEFAULT_SYNC_BACKOFF_MAX_SECS);
     }
 }
