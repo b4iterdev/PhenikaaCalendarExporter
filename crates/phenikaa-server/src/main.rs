@@ -18,6 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = ServerConfig::from_env();
+    phenikaa_core::configure_outbound_pacing(config.sync_min_delay_ms, config.sync_jitter_ms);
     config.ensure_dirs()?;
 
     let key = if !config.encryption_key.is_empty() {

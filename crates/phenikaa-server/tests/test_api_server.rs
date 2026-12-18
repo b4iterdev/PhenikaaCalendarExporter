@@ -699,3 +699,83 @@ async fn test_sync_queue_backs_off_and_pauses_on_rate_limit() {
     assert!(engine.process_next_queued().await.is_none());
     assert_eq!(_m429.hits(), 1);
 }
+
+#[tokio::test]
+async fn test_trigger_sync_api_returns_queue_status_and_cooldown_429() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = httpmock::MockServer::start();
+    let _cal = server.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/v1/student-academics/timetables/calendar-events");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"success":true,"data":{"data":[]}}"#);
+    });
+
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.auth_mode = "disabled".to_string();
+    config.sync_min_delay_ms = 0;
+    config.sync_jitter_ms = 0;
+    config.sync_cooldown_secs = 120;
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let user = database
+        .get_or_create_user("local-workspace", "Phenikaa Student")
+        .await
+        .unwrap();
+    database
+        .create_session("api-q-1", user.id, "Q", None, None, 24.0)
+        .await
+        .unwrap();
+    let enc = vault.encrypt("tok-q");
+    database
+        .update_session_credentials("api-q-1", "p-q", &enc, "fp-q")
+        .await
+        .unwrap();
+
+    let engine = Arc::new(
+        SyncEngine::new(config.clone(), database.clone(), vault, None)
+            .with_eduone_base_url(Some(server.base_url())),
+    );
+    let app = create_app(config, database, engine.clone(), None);
+
+    // 1. First trigger -> 200 queued at position 1
+    let req1 = Request::builder()
+        .method("POST")
+        .uri("/api/v1/sessions/api-q-1/sync")
+        .body(Body::empty())
+        .unwrap();
+    let res1 = app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(res1.status(), StatusCode::OK);
+    let body1: serde_json::Value =
+        serde_json::from_slice(&res1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body1["data"]["queue_status"], "queued");
+    assert_eq!(body1["data"]["position"], 1);
+
+    // 2. Second trigger before processing -> 200 already_queued
+    let req2 = Request::builder()
+        .method("POST")
+        .uri("/api/v1/sessions/api-q-1/sync")
+        .body(Body::empty())
+        .unwrap();
+    let res2 = app.clone().oneshot(req2).await.unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    let body2: serde_json::Value =
+        serde_json::from_slice(&res2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body2["data"]["queue_status"], "already_queued");
+
+    // 3. Process job, then trigger again -> 429 Too Many Requests with Retry-After
+    assert!(engine.process_next_queued().await.unwrap().ok);
+    let req3 = Request::builder()
+        .method("POST")
+        .uri("/api/v1/sessions/api-q-1/sync")
+        .body(Body::empty())
+        .unwrap();
+    let res3 = app.clone().oneshot(req3).await.unwrap();
+    assert_eq!(res3.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(res3.headers().contains_key("retry-after"));
+}

@@ -301,6 +301,11 @@ async fn resolve_eduone_session(
                 "auth_expired",
                 "EduOne rejected the email or password.",
             )),
+            Err(phenikaa_core::ClientError::RateLimited { .. }) => Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "upstream_rate_limited",
+                "EduOne is temporarily rate-limiting requests; please try again shortly.",
+            )),
             Err(_) => Err((
                 StatusCode::BAD_GATEWAY,
                 "upstream_failed",
@@ -477,7 +482,10 @@ pub async fn set_credentials_handler(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response();
     }
 
-    state.sync_engine.request_sync(&id).await;
+    let _ = state
+        .sync_engine
+        .request_sync_with_reason(&id, crate::sync::SyncReason::Login)
+        .await;
     ok_resp(serde_json::json!({
         "session_id": id,
         "profile_id": profile_id,
@@ -542,6 +550,22 @@ pub async fn one_shot_export_handler(
             "EduOne authentication expired; refresh your credentials.",
         )
         .into_response(),
+        Err(phenikaa_core::ClientError::RateLimited {
+            retry_after_secs, ..
+        }) => {
+            let mut resp = err_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                "upstream_rate_limited",
+                "EduOne is temporarily rate-limiting requests; please try again shortly.",
+            )
+            .into_response();
+            if let Some(secs) = retry_after_secs {
+                if let Ok(val) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+                    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, val);
+                }
+            }
+            resp
+        }
         Err(e) => {
             tracing::error!("one_shot_export upstream error: {e}");
             err_resp(
@@ -567,12 +591,49 @@ pub async fn trigger_sync_handler(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    state.sync_engine.request_sync(&sess.id).await;
-    ok_resp(serde_json::json!({
-        "message": "sync requested",
-        "session_id": sess.id
-    }))
-    .into_response()
+    match state.sync_engine.request_sync(&sess.id).await {
+        crate::sync::EnqueueOutcome::Queued { position } => ok_resp(serde_json::json!({
+            "message": "sync queued",
+            "session_id": sess.id,
+            "queue_status": "queued",
+            "position": position
+        }))
+        .into_response(),
+        crate::sync::EnqueueOutcome::AlreadyQueued { position } => ok_resp(serde_json::json!({
+            "message": "sync already queued",
+            "session_id": sess.id,
+            "queue_status": "already_queued",
+            "position": position
+        }))
+        .into_response(),
+        crate::sync::EnqueueOutcome::AlreadyRunning => ok_resp(serde_json::json!({
+            "message": "sync already running",
+            "session_id": sess.id,
+            "queue_status": "already_running"
+        }))
+        .into_response(),
+        crate::sync::EnqueueOutcome::Cooldown { retry_after_secs } => {
+            let msg = format!(
+                "Session was synced recently; wait {retry_after_secs}s before requesting another refresh."
+            );
+            let mut resp = err_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                "sync_cooldown",
+                &msg,
+            )
+            .into_response();
+            if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(axum::http::header::RETRY_AFTER, val);
+            }
+            resp
+        }
+        crate::sync::EnqueueOutcome::QueueFull => err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sync_queue_full",
+            "Sync queue is full; try again shortly.",
+        )
+        .into_response(),
+    }
 }
 
 pub async fn get_sync_runs_handler(
@@ -687,7 +748,10 @@ pub async fn google_callback_handler(
     };
     match gsync.exchange_code(&session_id, &query.code).await {
         Ok(_) => {
-            state.sync_engine.request_sync(&session_id).await;
+            let _ = state
+                .sync_engine
+                .request_sync_with_reason(&session_id, crate::sync::SyncReason::OAuthCallback)
+                .await;
             ok_resp(serde_json::json!({
                 "message": "Google Calendar connected successfully",
                 "session_id": session_id

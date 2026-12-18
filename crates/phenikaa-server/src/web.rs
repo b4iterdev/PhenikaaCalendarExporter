@@ -1693,6 +1693,13 @@ async fn one_shot_download_handler(Json(payload): Json<DownloadExportRequest>) -
                     "EduOne rejected the email or password.",
                 );
             }
+            Err(phenikaa_core::ClientError::RateLimited { .. }) => {
+                return json_err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "upstream_rate_limited",
+                    "EduOne is temporarily rate-limiting requests. Try again shortly.",
+                );
+            }
             Err(_) => {
                 return json_err(
                     StatusCode::BAD_GATEWAY,
@@ -1721,6 +1728,13 @@ async fn one_shot_download_handler(Json(payload): Json<DownloadExportRequest>) -
                 StatusCode::UNAUTHORIZED,
                 "auth_expired",
                 "EduOne authentication expired; check your credentials or token.",
+            );
+        }
+        Err(phenikaa_core::ClientError::RateLimited { .. }) => {
+            return json_err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "upstream_rate_limited",
+                "EduOne is temporarily rate-limiting requests. Try again shortly.",
             );
         }
         Err(e) => {

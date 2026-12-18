@@ -259,7 +259,9 @@ impl LoginBroker {
                                 });
                                 return;
                             }
-                            sync_engine.request_sync(&sid).await;
+                            let _ = sync_engine
+                                .request_sync_with_reason(&sid, crate::sync::SyncReason::Login)
+                                .await;
                             let _ = state_tx.send(LoginState::Completed);
                         }
                         Err(e) => {
