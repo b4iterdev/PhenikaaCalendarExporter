@@ -1177,10 +1177,46 @@ pub async fn me_handler(
     }
 }
 
+pub async fn openapi_handler() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "openapi": "3.0.3",
+        "info": {
+            "title": "Phenikaa Calendar API",
+            "version": "1.0.0"
+        },
+        "paths": {
+            "/api/v1/health": {"get": {"summary": "Health check"}},
+            "/api/v1/status": {"get": {"summary": "Service status"}},
+            "/api/v1/me": {"get": {"summary": "Current user and token scopes"}},
+            "/api/v1/tokens": {
+                "get": {"summary": "List API tokens"},
+                "post": {"summary": "Create API token"}
+            },
+            "/api/v1/tokens/{id}": {"delete": {"summary": "Revoke API token"}},
+            "/api/v1/sessions": {
+                "get": {"summary": "List sessions"},
+                "post": {"summary": "Create session"}
+            },
+            "/api/v1/sessions/{id}": {
+                "get": {"summary": "Get session"},
+                "patch": {"summary": "Update session"},
+                "delete": {"summary": "Delete session"}
+            },
+            "/api/v1/sessions/{id}/credentials": {"post": {"summary": "Set EduOne credentials"}},
+            "/api/v1/sessions/{id}/events": {"get": {"summary": "Get session events"}},
+            "/api/v1/sessions/{id}/exports": {"get": {"summary": "List session exports"}},
+            "/api/v1/sessions/{id}/sync": {"post": {"summary": "Trigger sync"}},
+            "/api/v1/sessions/{id}/sync_runs": {"get": {"summary": "List sync runs"}},
+            "/api/v1/export/one-shot": {"post": {"summary": "One-shot export"}}
+        }
+    }))
+}
+
 pub fn api_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
         .route("/status", get(status_handler))
+        .route("/openapi.json", get(openapi_handler))
         .route("/me", get(me_handler))
         .route("/tokens", get(list_tokens_handler).post(create_token_handler))
         .route("/tokens/{id}", delete(revoke_token_handler))

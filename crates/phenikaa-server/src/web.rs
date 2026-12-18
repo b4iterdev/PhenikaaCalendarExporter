@@ -1961,7 +1961,7 @@ pub fn create_app(
 
     Router::new()
         .route("/", get(root_handler))
-        .route("/healthz", get(|| async { (StatusCode::OK, "ok") }))
+        .route("/healthz", get(|| async { Json(serde_json::json!({ "ok": true })) }))
         .route("/about", get(about_handler))
         .route("/privacy", get(privacy_handler))
         .route("/terms", get(terms_handler))

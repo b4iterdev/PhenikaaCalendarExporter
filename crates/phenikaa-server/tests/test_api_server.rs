@@ -255,9 +255,18 @@ async fn test_session_patch_delete_events_status_healthz() {
     let sync_engine = Arc::new(SyncEngine::new(config.clone(), database.clone(), vault, None));
     let app = create_app(config, database, sync_engine, None);
 
-    // /healthz and /api/v1/status
+    // /healthz, /api/v1/status, and /api/v1/openapi.json
     let res = app.clone().oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let healthz: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(healthz["ok"], true);
+
+    let res = app.clone().oneshot(Request::builder().uri("/api/v1/openapi.json").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let spec = String::from_utf8(body.to_vec()).unwrap();
+    assert!(spec.contains("/api/v1/sessions/{id}/events"));
 
     let res = app.clone().oneshot(Request::builder().uri("/api/v1/status").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);

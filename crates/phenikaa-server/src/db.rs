@@ -239,6 +239,29 @@ impl<'r> FromRow<'r, SqliteRow> for GoogleConnection {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GoogleUserGrant {
+    pub user_id: i64,
+    pub google_sub: String,
+    pub email: String,
+    pub credentials_encrypted: String,
+    pub sync_enabled: i64,
+    pub last_error: Option<String>,
+}
+
+impl<'r> FromRow<'r, SqliteRow> for GoogleUserGrant {
+    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            user_id: row.try_get("user_id")?,
+            google_sub: row.try_get("google_sub")?,
+            email: row.try_get("email")?,
+            credentials_encrypted: row.try_get("credentials_encrypted")?,
+            sync_enabled: row.try_get("sync_enabled")?,
+            last_error: row.try_get("last_error")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GoogleEventLink {
     pub session_id: String,
     pub calendar_id: String,
@@ -373,6 +396,61 @@ impl Database {
             .fetch_optional(&self.pool)
             .await?;
         Ok(sess)
+    }
+
+    pub async fn find_user(&self, subject: &str) -> Result<Option<User>, DbError> {
+        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE oidc_sub = ?")
+            .bind(subject)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(user)
+    }
+
+    pub async fn find_user_by_id(&self, id: i64) -> Result<Option<User>, DbError> {
+        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(user)
+    }
+
+    pub async fn get_google_user_grant(
+        &self,
+        user_id: i64,
+    ) -> Result<Option<GoogleUserGrant>, DbError> {
+        let grant = sqlx::query_as::<_, GoogleUserGrant>(
+            "SELECT * FROM google_user_grants WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(grant)
+    }
+
+    pub async fn save_google_user_grant(
+        &self,
+        user_id: i64,
+        google_sub: &str,
+        email: &str,
+        credentials_encrypted: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"INSERT INTO google_user_grants (user_id, google_sub, email, credentials_encrypted, sync_enabled)
+               VALUES (?, ?, ?, ?, 1)
+               ON CONFLICT(user_id) DO UPDATE SET
+                 google_sub = excluded.google_sub,
+                 email = excluded.email,
+                 credentials_encrypted = excluded.credentials_encrypted,
+                 sync_enabled = 1,
+                 last_error = NULL"#,
+        )
+        .bind(user_id)
+        .bind(google_sub)
+        .bind(email)
+        .bind(credentials_encrypted)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn create_session(
@@ -749,6 +827,15 @@ impl Database {
         .bind(calendar_id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub async fn set_google_user_sync(&self, user_id: i64, enabled: bool) -> Result<(), DbError> {
+        sqlx::query("UPDATE google_user_grants SET sync_enabled = ? WHERE user_id = ?")
+            .bind(if enabled { 1 } else { 0 })
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
