@@ -89,7 +89,7 @@ Still unported: live MJPEG Playwright stream (`server/login_broker.py`), which r
 - `crates/phenikaa-server/src/portal_login.rs` adds `LoginBroker`, `LoginAttempt`, and `validate_event`.
 - `ui.rs` adds `GET /sessions/{id}/login` (streamed sign-in console), `GET /sessions/{id}/stream` (`multipart/x-mixed-replace; boundary=frame`), `POST /sessions/{id}/event`, and `GET /sessions/{id}/status.json`.
 
-Note: the slim container image (`Dockerfile`) stays lightweight without Chromium; installing `python3` + `playwright` + Chromium in the runtime image enables live streaming on the cluster.
+Note: `portal_login.rs` now uses a pure-Rust CDP client (`tokio-tungstenite`) driving Chromium directly (`--headless=new --remote-debugging-port=0`), and `Dockerfile` installs `chromium` + `fonts-liberation` with zero Python runtime dependencies.
 
 ## Out of this map
 
