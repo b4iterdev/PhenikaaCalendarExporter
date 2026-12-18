@@ -30,6 +30,7 @@ struct WebState {
     config: ServerConfig,
     database: Database,
     broker: LoginBroker,
+    oneshot_limiter: Arc<crate::rate_limit::IpRateLimiter>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -966,22 +967,45 @@ fn render_about_page(lang: Lang) -> String {
     render_layout(title, "about", lang, "/about", &main_html)
 }
 
-async fn probe_eduone() -> (bool, Option<u128>) {
-    let client = match reqwest::Client::builder()
+static EDUONE_PROBE_CACHE: tokio::sync::Mutex<Option<(Instant, bool, Option<u128>)>> =
+    tokio::sync::Mutex::const_new(None);
+const EDUONE_PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+async fn probe_eduone_cached(
+    cache: &tokio::sync::Mutex<Option<(Instant, bool, Option<u128>)>>,
+    url: &str,
+    ttl: Duration,
+) -> (bool, Option<u128>) {
+    let mut guard = cache.lock().await;
+    if let Some((checked_at, ok, ms)) = *guard {
+        if checked_at.elapsed() < ttl {
+            return (ok, ms);
+        }
+    }
+
+    let result = match reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .build()
     {
-        Ok(c) => c,
-        Err(_) => return (false, None),
-    };
-    let start = Instant::now();
-    match client.get(PORTAL_BASE_URL).send().await {
-        Ok(resp) => {
-            let ms = start.elapsed().as_millis();
-            (resp.status().as_u16() < 500, Some(ms))
+        Ok(client) => {
+            let start = Instant::now();
+            match client.get(url).send().await {
+                Ok(resp) => {
+                    let ms = start.elapsed().as_millis();
+                    (resp.status().as_u16() < 500, Some(ms))
+                }
+                Err(_) => (false, None),
+            }
         }
         Err(_) => (false, None),
-    }
+    };
+
+    *guard = Some((Instant::now(), result.0, result.1));
+    result
+}
+
+async fn probe_eduone() -> (bool, Option<u128>) {
+    probe_eduone_cached(&EDUONE_PROBE_CACHE, PORTAL_BASE_URL, EDUONE_PROBE_CACHE_TTL).await
 }
 
 fn render_status_page(
@@ -1631,7 +1655,28 @@ fn json_err(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(body)).into_response()
 }
 
-async fn one_shot_download_handler(Json(payload): Json<DownloadExportRequest>) -> Response {
+async fn one_shot_download_handler(
+    State(state): State<WebState>,
+    connect_info: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: HeaderMap,
+    Json(payload): Json<DownloadExportRequest>,
+) -> Response {
+    let client_ip = crate::rate_limit::extract_client_ip(
+        &headers,
+        connect_info.map(|c| c.0 .0.ip()),
+        &state.config.trusted_proxies,
+    );
+    if let Err(retry_after) = state.oneshot_limiter.check(&client_ip) {
+        let mut resp = json_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many one-shot export requests. Please wait a moment and try again.",
+        );
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return resp;
+    }
     let (Some(start), Some(end)) = (
         parse_flexible_date(&payload.start),
         parse_flexible_date(&payload.end),
@@ -1864,11 +1909,17 @@ pub fn create_app(
     sync_engine: Arc<SyncEngine>,
     google_service: Option<crate::google::GoogleCalendarService>,
 ) -> Router {
+    let oneshot_limiter = Arc::new(crate::rate_limit::IpRateLimiter::new(
+        config.oneshot_rate_limit_max,
+        config.oneshot_rate_limit_window_secs,
+    ));
+
     let app_state = AppState {
         config: config.clone(),
         database,
         sync_engine,
         google_service,
+        oneshot_limiter: oneshot_limiter.clone(),
     };
 
     let broker = LoginBroker::new(
@@ -1882,6 +1933,7 @@ pub fn create_app(
         config: config.clone(),
         database: app_state.database.clone(),
         broker,
+        oneshot_limiter,
     };
 
     let static_dir = std::env::current_dir()
@@ -1904,6 +1956,7 @@ pub fn create_app(
         .route("/settings", get(settings_handler))
         .route("/account/delete", post(delete_account_handler))
         .route("/exports/{session_id}/{filename}", get(download_export_handler))
+        .route("/export/download", post(one_shot_download_handler))
         .with_state(web_state);
 
     Router::new()
@@ -1913,7 +1966,6 @@ pub fn create_app(
         .route("/privacy", get(privacy_handler))
         .route("/terms", get(terms_handler))
         .route("/language", get(language_handler))
-        .route("/export/download", post(one_shot_download_handler))
         .merge(web_state_routes)
         .nest("/api/v1", api_router(app_state))
         .nest_service("/static", ServeDir::new(static_dir))
@@ -1943,4 +1995,26 @@ pub fn create_app(
                 HeaderValue::from_static("no-referrer"),
             ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_probe_eduone_cached_coalesces_within_ttl() {
+        let server = httpmock::MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/");
+            then.status(200).body("ok");
+        });
+        let cache = tokio::sync::Mutex::new(None);
+        let (ok1, ms1) =
+            probe_eduone_cached(&cache, &server.base_url(), Duration::from_secs(30)).await;
+        let (ok2, ms2) =
+            probe_eduone_cached(&cache, &server.base_url(), Duration::from_secs(30)).await;
+        assert!(ok1 && ok2);
+        assert_eq!(ms1, ms2);
+        assert_eq!(mock.hits(), 1);
+    }
 }

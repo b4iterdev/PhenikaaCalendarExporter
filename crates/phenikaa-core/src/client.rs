@@ -77,7 +77,11 @@ fn compute_jitter_ms(max_jitter_ms: u64) -> u64 {
         .unwrap_or(0);
     let seq = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mixed = nanos ^ seq.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    mixed % (max_jitter_ms + 1)
+    if max_jitter_ms == u64::MAX {
+        mixed
+    } else {
+        mixed % (max_jitter_ms + 1)
+    }
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
@@ -1004,4 +1008,16 @@ pub async fn export_calendar_files(
         xlsx: Some(xlsx_path.to_string_lossy().to_string()),
         ics: Some(ics_path.to_string_lossy().to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_jitter_ms_handles_zero_and_u64_max() {
+        assert_eq!(compute_jitter_ms(0), 0);
+        let _ = compute_jitter_ms(u64::MAX);
+        assert!(compute_jitter_ms(500) <= 500);
+    }
 }

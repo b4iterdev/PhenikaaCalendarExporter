@@ -31,6 +31,7 @@ pub struct AppState {
     pub database: Database,
     pub sync_engine: Arc<SyncEngine>,
     pub google_service: Option<crate::google::GoogleCalendarService>,
+    pub oneshot_limiter: Arc<crate::rate_limit::IpRateLimiter>,
 }
 
 #[derive(Serialize)]
@@ -495,8 +496,24 @@ pub async fn set_credentials_handler(
 }
 
 pub async fn one_shot_export_handler(
+    State(state): State<AppState>,
+    connect_info: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: HeaderMap,
     Json(payload): Json<OneShotExportRequest>,
 ) -> impl IntoResponse {
+    let client_ip = crate::rate_limit::extract_client_ip(
+        &headers,
+        connect_info.map(|c| c.0 .0.ip()),
+        &state.config.trusted_proxies,
+    );
+    if let Err(retry_after) = state.oneshot_limiter.check(&client_ip) {
+        let msg = format!("Too many one-shot export requests; wait {retry_after}s before retrying.");
+        let mut resp = err_resp(StatusCode::TOO_MANY_REQUESTS, "rate_limited", &msg).into_response();
+        if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, val);
+        }
+        return resp;
+    }
     let (Some(start), Some(end)) = (
         parse_flexible_date(&payload.start),
         parse_flexible_date(&payload.end),

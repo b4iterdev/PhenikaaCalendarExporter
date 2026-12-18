@@ -47,7 +47,11 @@ fn compute_sync_jitter_ms(max_jitter_ms: u64) -> u64 {
         .unwrap_or(0);
     let seq = SYNC_JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mixed = nanos ^ seq.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    mixed % (max_jitter_ms + 1)
+    if max_jitter_ms == u64::MAX {
+        mixed
+    } else {
+        mixed % (max_jitter_ms + 1)
+    }
 }
 
 #[derive(Error, Debug)]
@@ -73,6 +77,7 @@ pub struct SyncResult {
     pub refreshed: bool,
     pub detail: String,
     pub rate_limited: bool,
+    pub rate_limit_status: Option<u16>,
     pub retry_after_secs: Option<u64>,
 }
 
@@ -171,6 +176,7 @@ struct SyncQueueState {
     last_completed: HashMap<String, Instant>,
     backoff_until: Option<Instant>,
     consecutive_rate_limits: u32,
+    last_403_session: Option<String>,
 }
 
 #[derive(Clone)]
@@ -348,31 +354,48 @@ impl SyncEngine {
             state.in_flight = None;
             guard.disarm();
             if res.rate_limited {
-                state.consecutive_rate_limits = state.consecutive_rate_limits.saturating_add(1);
-                let shift = state.consecutive_rate_limits.saturating_sub(1).min(6);
-                let exp_secs = self
-                    .config
-                    .sync_backoff_base_secs
-                    .saturating_mul(1u64 << shift)
-                    .min(self.config.sync_backoff_max_secs);
-                let capped_retry_after = res
-                    .retry_after_secs
-                    .unwrap_or(0)
-                    .min(self.config.sync_backoff_max_secs);
-                let pause_secs = capped_retry_after.max(exp_secs).max(1);
-                state.backoff_until = Instant::now().checked_add(Duration::from_secs(pause_secs));
-                job.attempts = job.attempts.saturating_add(1);
-                if job.attempts < MAX_RATE_LIMIT_RETRIES
-                    && state.pending.len() < self.config.sync_max_queue_size
-                    && !state.pending.iter().any(|j| j.session_id == job.session_id)
-                {
-                    state.pending.push_back(job);
+                let is_single_account_403 = res.rate_limit_status == Some(403)
+                    && state
+                        .last_403_session
+                        .as_deref()
+                        .is_none_or(|prev| prev == job.session_id);
+
+                if is_single_account_403 {
+                    state.last_403_session = Some(job.session_id.clone());
+                    tracing::warn!(
+                        "EduOne returned HTTP 403 for session {}; not pausing global queue until a second distinct session also fails with 403",
+                        job.session_id
+                    );
+                } else {
+                    state.consecutive_rate_limits = state.consecutive_rate_limits.saturating_add(1);
+                    let shift = state.consecutive_rate_limits.saturating_sub(1).min(6);
+                    let exp_secs = self
+                        .config
+                        .sync_backoff_base_secs
+                        .saturating_mul(1u64 << shift)
+                        .min(self.config.sync_backoff_max_secs);
+                    let capped_retry_after = res
+                        .retry_after_secs
+                        .unwrap_or(0)
+                        .min(self.config.sync_backoff_max_secs);
+                    let pause_secs = capped_retry_after.max(exp_secs).max(1);
+                    state.backoff_until =
+                        Instant::now().checked_add(Duration::from_secs(pause_secs));
+                    job.attempts = job.attempts.saturating_add(1);
+                    if job.attempts < MAX_RATE_LIMIT_RETRIES
+                        && state.pending.len() < self.config.sync_max_queue_size
+                        && !state.pending.iter().any(|j| j.session_id == job.session_id)
+                    {
+                        state.pending.push_back(job);
+                    }
+                    tracing::warn!(
+                        "EduOne rate-limited/blocked sync (status={:?}); pausing queue for {pause_secs}s (consecutive={})",
+                        res.rate_limit_status,
+                        state.consecutive_rate_limits
+                    );
                 }
-                tracing::warn!(
-                    "EduOne rate-limited/blocked sync; pausing queue for {pause_secs}s (consecutive={})",
-                    state.consecutive_rate_limits
-                );
             } else {
+                state.last_403_session = None;
                 if res.ok {
                     state.consecutive_rate_limits = 0;
                     state.backoff_until = None;
@@ -472,6 +495,7 @@ impl SyncEngine {
                     refreshed: false,
                     detail: format!("db error recording run: {e}"),
                     rate_limited: false,
+                    rate_limit_status: None,
                     retry_after_secs: None,
                 };
             }
@@ -501,18 +525,20 @@ impl SyncEngine {
                     refreshed,
                     detail,
                     rate_limited: false,
+                    rate_limit_status: None,
                     retry_after_secs: None,
                 }
             }
             Err(e) => {
                 let finished_at = Utc::now().to_rfc3339();
                 let detail = e.to_string();
-                let (rate_limited, retry_after_secs) = match &e {
+                let (rate_limited, rate_limit_status, retry_after_secs) = match &e {
                     SyncError::Client(phenikaa_core::ClientError::RateLimited {
+                        status,
                         retry_after_secs,
                         ..
-                    }) => (true, *retry_after_secs),
-                    _ => (false, None),
+                    }) => (true, Some(*status), *retry_after_secs),
+                    _ => (false, None, None),
                 };
                 let needs_human = matches!(
                     e,
@@ -544,6 +570,7 @@ impl SyncEngine {
                     refreshed: false,
                     detail,
                     rate_limited,
+                    rate_limit_status,
                     retry_after_secs,
                 }
             }

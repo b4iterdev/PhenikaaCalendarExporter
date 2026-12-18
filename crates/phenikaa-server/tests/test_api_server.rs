@@ -894,3 +894,135 @@ async fn test_in_flight_dedup_login_followup_and_cancel_drop_safety() {
     let res = engine.process_next_queued().await.unwrap();
     assert!(res.ok);
 }
+
+#[tokio::test]
+async fn test_single_account_403_does_not_pause_other_sessions_but_two_403s_do() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = httpmock::MockServer::start();
+
+    let _s1_403 = server.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/v1/student-academics/timetables/calendar-events")
+            .header("x-access-token", "tok-bad-1");
+        then.status(403).body("Forbidden");
+    });
+    let _s2_ok = server.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/v1/student-academics/timetables/calendar-events")
+            .header("x-access-token", "tok-good");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"success":true,"data":{"data":[]}}"#);
+    });
+    let _s3_403 = server.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/v1/student-academics/timetables/calendar-events")
+            .header("x-access-token", "tok-bad-2");
+        then.status(403).body("WAF Forbidden");
+    });
+
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.sync_min_delay_ms = 0;
+    config.sync_jitter_ms = 0;
+    config.sync_cooldown_secs = 0;
+    config.sync_backoff_base_secs = 30;
+    config.sync_backoff_max_secs = 60;
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+
+    for (uid, sid, tok) in [
+        ("u403-1", "s403-1", "tok-bad-1"),
+        ("u403-2", "s403-2", "tok-good"),
+        ("u403-3", "s403-3", "tok-bad-2"),
+    ] {
+        let user = database.get_or_create_user(uid, uid).await.unwrap();
+        database
+            .create_session(sid, user.id, sid, None, None, 24.0)
+            .await
+            .unwrap();
+        let enc = vault.encrypt(tok);
+        database
+            .update_session_credentials(sid, sid, &enc, sid)
+            .await
+            .unwrap();
+    }
+
+    let engine = Arc::new(
+        SyncEngine::new(config, database, vault, None)
+            .with_eduone_base_url(Some(server.base_url())),
+    );
+
+    // 1. Single account 403 -> does NOT pause queue; s403-2 succeeds immediately
+    engine.request_sync("s403-1").await;
+    engine.request_sync("s403-2").await;
+    let r1 = engine.process_next_queued().await.unwrap();
+    assert!(!r1.ok);
+    assert!(engine.queue_snapshot().await.paused_for_secs.is_none());
+
+    let r2 = engine.process_next_queued().await.unwrap();
+    assert!(r2.ok);
+
+    // 2. Two distinct sessions hitting 403 consecutively -> triggers global backoff
+    engine.request_sync("s403-1").await;
+    engine.request_sync("s403-3").await;
+    let _ = engine.process_next_queued().await.unwrap();
+    assert!(engine.queue_snapshot().await.paused_for_secs.is_none());
+    let _ = engine.process_next_queued().await.unwrap();
+    assert!(engine.queue_snapshot().await.paused_for_secs.unwrap_or(0) >= 25);
+}
+
+#[tokio::test]
+async fn test_oneshot_endpoints_enforce_per_ip_rate_limit() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.auth_mode = "disabled".to_string();
+    config.oneshot_rate_limit_max = 2;
+    config.oneshot_rate_limit_window_secs = 60;
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let engine = Arc::new(SyncEngine::new(config.clone(), database.clone(), vault, None));
+    let app = create_app(config, database, engine, None);
+
+    // Hit /api/v1/export/one-shot twice (invalid range -> 400, still consumes per-IP budget)
+    for _ in 0..2 {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/export/one-shot")
+            .header("content-type", "application/json")
+            .header("x-real-ip", "198.51.100.10")
+            .body(Body::from(r#"{"start":"bad","end":"bad"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 3rd request from same IP on /export/download shares the budget -> 429 + Retry-After
+    let req3 = Request::builder()
+        .method("POST")
+        .uri("/export/download")
+        .header("content-type", "application/json")
+        .header("x-real-ip", "198.51.100.10")
+        .body(Body::from(r#"{"start":"bad","end":"bad"}"#))
+        .unwrap();
+    let res3 = app.clone().oneshot(req3).await.unwrap();
+    assert_eq!(res3.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(res3.headers().contains_key("retry-after"));
+
+    // Different IP is unaffected (gets 400, not 429)
+    let req4 = Request::builder()
+        .method("POST")
+        .uri("/api/v1/export/one-shot")
+        .header("content-type", "application/json")
+        .header("x-real-ip", "198.51.100.20")
+        .body(Body::from(r#"{"start":"bad","end":"bad"}"#))
+        .unwrap();
+    let res4 = app.clone().oneshot(req4).await.unwrap();
+    assert_eq!(res4.status(), StatusCode::BAD_REQUEST);
+}

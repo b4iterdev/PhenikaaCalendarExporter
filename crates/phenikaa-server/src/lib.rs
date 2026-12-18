@@ -5,6 +5,7 @@ pub mod db;
 pub mod google;
 pub mod login_broker;
 pub(crate) mod pages;
+pub mod rate_limit;
 pub mod sync;
 pub mod web;
 

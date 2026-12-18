@@ -13,6 +13,8 @@ pub const DEFAULT_SYNC_COOLDOWN_SECS: u64 = 60;
 pub const DEFAULT_SYNC_MAX_QUEUE_SIZE: usize = 500;
 pub const DEFAULT_SYNC_BACKOFF_BASE_SECS: u64 = 60;
 pub const DEFAULT_SYNC_BACKOFF_MAX_SECS: u64 = 900;
+pub const DEFAULT_ONESHOT_RATE_LIMIT_MAX: usize = 10;
+pub const DEFAULT_ONESHOT_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 pub const DEFAULT_RANGE_START_MONTH: u32 = 8;
 pub const DEFAULT_RANGE_START_DAY: u32 = 1;
 
@@ -42,6 +44,8 @@ pub struct ServerConfig {
     pub sync_max_queue_size: usize,
     pub sync_backoff_base_secs: u64,
     pub sync_backoff_max_secs: u64,
+    pub oneshot_rate_limit_max: usize,
+    pub oneshot_rate_limit_window_secs: u64,
     pub encryption_key: String,
     pub auth_mode: String,
     pub oidc_issuer: String,
@@ -68,6 +72,11 @@ impl std::fmt::Debug for ServerConfig {
             .field("sync_max_queue_size", &self.sync_max_queue_size)
             .field("sync_backoff_base_secs", &self.sync_backoff_base_secs)
             .field("sync_backoff_max_secs", &self.sync_backoff_max_secs)
+            .field("oneshot_rate_limit_max", &self.oneshot_rate_limit_max)
+            .field(
+                "oneshot_rate_limit_window_secs",
+                &self.oneshot_rate_limit_window_secs,
+            )
             .field(
                 "encryption_key",
                 if self.encryption_key.is_empty() { &"" } else { &"[REDACTED]" },
@@ -138,6 +147,16 @@ impl ServerConfig {
             .and_then(|s| s.parse().ok())
             .unwrap_or(DEFAULT_SYNC_BACKOFF_MAX_SECS)
             .max(sync_backoff_base_secs);
+        let oneshot_rate_limit_max = env::var("PHENIKAA_ONESHOT_RATE_LIMIT_MAX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ONESHOT_RATE_LIMIT_MAX)
+            .max(1);
+        let oneshot_rate_limit_window_secs = env::var("PHENIKAA_ONESHOT_RATE_LIMIT_WINDOW_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_ONESHOT_RATE_LIMIT_WINDOW_SECS)
+            .max(1);
         let encryption_key = env::var("PHENIKAA_SERVER_KEY").unwrap_or_default();
         let auth_mode = env::var("PHENIKAA_SERVER_AUTH").unwrap_or_else(|_| "oidc".to_string());
         let oidc_issuer = env::var("PHENIKAA_OIDC_ISSUER").unwrap_or_default();
@@ -168,6 +187,8 @@ impl ServerConfig {
             sync_max_queue_size,
             sync_backoff_base_secs,
             sync_backoff_max_secs,
+            oneshot_rate_limit_max,
+            oneshot_rate_limit_window_secs,
             encryption_key,
             auth_mode,
             oidc_issuer,
