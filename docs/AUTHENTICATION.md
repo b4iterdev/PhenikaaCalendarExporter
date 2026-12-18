@@ -2,49 +2,37 @@
 
 [Back to the README](../README.md)
 
-The exporter never stores passwords. It reads session data produced by your own authenticated Phenikaa portal session. Choose exactly one authentication source.
+The exporter never stores passwords. It uses EduOne session tokens (`access_token` and `refresh_token`) produced by your own authenticated session on `https://student.eduone.edu.vn`. Choose one authentication source.
 
-## Automated browser login (recommended)
+## Automated browser login (recommended — supports Google Sign-In & email/password)
 
 ```bash
-python -m pip install -e "[login]"
+python -m pip install -e ".[login]"
 playwright install chromium
 python phenikaa_exporter.py --start 2026-08-01 --end 2027-01-31 --browser-login --out-dir exports
 ```
 
-Chromium opens the portal and captures `userId` and `tokenJWT` from the page’s own responses. A persistent `.browser-profile/` may keep the login between runs.
+Chromium opens `https://student.eduone.edu.vn/feat/student/trainings/student-calendar` and passively captures `access_token`, `refresh_token`, and `profile_id` after you sign in (whether via Google Sign-In or email/password). Credentials are written to `.auth.json` with `0600` permissions, and `.browser-profile/` retains cookies between runs.
 
-## Local Chromium cache
+## Direct email & password exchange (CLI)
 
-Sign in and run against the browser’s `Cache_Data` directory:
-
-```bash
-python phenikaa_exporter.py \
-  --start 2026-08-01 --end 2026-10-31 \
-  --cache-dir "$HOME/Library/Application Support/Hermes/Partitions/hermes-preview/Cache/Cache_Data" \
-  --out-dir exports --prefix current_semester
-```
-
-Chrome commonly uses `~/Library/Caches/Google/Chrome/<Profile>/Cache/Cache_Data`. Paths vary by browser and version.
-
-## Saved authenticated HTML
-
-Save the authenticated `index.aspx` response and run:
+If your EduOne account uses an email and password (not Google-only):
 
 ```bash
-python phenikaa_exporter.py --start 2026-08-01 --end 2026-10-31 --bootstrap-html /private/path/authenticated-index.html --out-dir exports
+python phenikaa_exporter.py --start 2026-08-01 --end 2027-01-31 --email student@phenikaa-uni.edu.vn --save-auth .auth.json --out-dir exports
 ```
 
-The file contains a bearer token; delete it after use.
+You will be prompted for your password securely (or you can provide `PHENIKAA_EDUONE_PASSWORD` in the environment). The password is sent once to `POST https://eduone.edu.vn/api/v1/auth/login` and is never stored. Passing `--save-auth .auth.json` saves only the returned tokens (`0600`).
 
 ## Private authentication JSON
 
-Create `.auth.json` containing the internal user ID and token:
+Create `.auth.json` containing your EduOne tokens:
 
 ```json
 {
-  "userId": "YOUR_32_CHARACTER_INTERNAL_USER_ID",
-  "tokenJWT": "YOUR_TOKEN_WITHOUT_THE_BEARER_PREFIX"
+  "access_token": "YOUR_EDUONE_ACCESS_TOKEN",
+  "refresh_token": "YOUR_EDUONE_REFRESH_TOKEN",
+  "profile_id": "OPTIONAL_STUDENT_PROFILE_UUID"
 }
 ```
 
@@ -53,17 +41,16 @@ chmod 600 .auth.json
 python phenikaa_exporter.py --start 2026-08-01 --end 2027-01-31 --auth-json .auth.json --out-dir exports
 ```
 
-`userId` can be read from `window.edu?.system?.userId` in the authenticated portal. `tokenJWT` is the value after `Bearer` in an authenticated calendar API request. Never share either value.
+You can inspect `X-Access-Token` and `X-Refresh-Token` from any authenticated request to `https://eduone.edu.vn/api/v1/...` in your browser DevTools Network tab (or `active_access_token` / `active_refresh_token` in `sessionStorage`). Never share either token.
 
-## Server one-shot export
+## Server one-shot export & persistent sessions
 
-After signing in to the calendar server through its configured OIDC provider, the dashboard can create an export without creating or syncing a retained Phenikaa session. Choose either the saved authenticated `index.aspx` HTML method or the manual `userId` plus `tokenJWT` method. Do not fill both credential sections.
-
-The server decodes or uses these values only for the current request and returns a ZIP containing JSON, XLSX, and ICS files. It does not retain the submitted HTML or credentials. “Bootstrap HTML” in this workflow refers to the portal's saved authenticated response, not the Bootstrap CSS framework.
+- **One-shot export (`/`, `POST /export`, `POST /api/v1/export/one-shot`)**: provide either your EduOne email & password (exchanged for temporary tokens and never stored) or `access_token` (with optional `refresh_token`). Returns a ZIP containing JSON, XLSX, and ICS files without storing credentials or starting sync.
+- **Retained dashboard session**: sign in via the streamed browser (supports Google Sign-In & email/password) or the direct EduOne email/password form on the session login page. The server encrypts and stores only `access_token` and `refresh_token`, automatically persisting rotated tokens returned by EduOne response headers.
 
 ## Security
 
-- `.auth.json` contains a bearer token and is git-ignored; never commit, paste, or screenshot it.
+- `.auth.json` contains live session tokens and is git-ignored; never commit, paste, or screenshot it.
 - `.browser-profile/` contains live cookies and should be treated like a password.
 - Exports may contain private academic information.
 

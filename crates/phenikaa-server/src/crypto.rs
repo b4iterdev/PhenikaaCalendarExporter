@@ -29,14 +29,24 @@ pub fn load_or_create_key<P: AsRef<Path>>(path: P) -> Result<String, CryptoError
     }
 
     let key = Fernet::generate_key();
-    fs::write(p, &key)?;
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(p)?.permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(p, perms)?;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(p)?;
+        file.write_all(key.as_bytes())?;
+        file.sync_all()?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::write(p, &key)?;
     }
 
     Ok(key)

@@ -4,664 +4,127 @@
 
 @layer base {
   :root {
-    --background: 0 0% 100%;
-    --foreground: 220 11% 15%;
-    --card: 0 0% 100%;
-    --card-foreground: 220 11% 15%;
-    --muted: 220 14% 96%;
-    --muted-foreground: 220 9% 46%;
-    --border: 220 13% 91%;
-    --primary: 221 83% 53%;
+    /* Ink Light neutral ramp (Phenikaa Unslop) */
+    --background: 216 33% 97%;           /* #F5F7FA */
+    --card: 0 0% 100%;                   /* #FFFFFF */
+    --card-foreground: 221 39% 11%;      /* #111827 */
+    --muted: 218 25% 94%;                /* #ECEFF4 */
+    --foreground: 221 39% 11%;           /* #111827 */
+    --secondary-foreground: 217 15% 35%; /* #4B5565 */
+    --muted-foreground: 220 12% 47%;     /* #6B7487 */
+    --border: 218 23% 90%;               /* hairline equivalent */
+
+    /* Single committed Royal Blue accent */
+    --primary: 221 83% 53%;              /* #2563EB */
+    --primary-hover: 224 76% 48%;        /* #1D4ED8 */
+    --primary-tint: 221 100% 97%;        /* #EFF4FF */
     --primary-foreground: 0 0% 100%;
     --accent: 221 83% 53%;
     --accent-foreground: 0 0% 100%;
-    --panel: 220 14% 97%;
-    --destructive: 0 72% 42%;
+
+    /* Semantic */
+    --destructive: 0 72% 51%;            /* #DC2626 */
     --destructive-foreground: 0 0% 100%;
   }
 
   *, ::before, ::after {
-    @apply border-border;
+    border-color: rgba(17, 24, 39, 0.08);
   }
 
   html {
-    @apply scroll-smooth;
+    scroll-behavior: smooth;
   }
 
   body {
     @apply min-h-screen bg-background font-sans text-foreground antialiased;
-    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
-  h1, h2, h3 {
-    @apply font-sans font-bold tracking-[-0.022em];
-  }
-
-  a {
-    @apply text-accent;
-  }
-
-  img {
-    @apply block w-full rounded-xl bg-muted object-contain;
+  h1, h2, h3, h4 {
+    @apply font-sans font-medium text-foreground;
   }
 
   ::selection {
-    background: hsl(var(--accent) / 0.16);
+    background: rgba(37, 99, 235, 0.14);
   }
 
   :focus-visible {
-    @apply outline-none ring-2 ring-accent/40 ring-offset-2 ring-offset-background;
+    @apply outline-none ring-2 ring-primary/40 ring-offset-2 ring-offset-background;
   }
 }
 
 @layer components {
-  header, main, footer {
-    @apply mx-auto w-full max-w-6xl px-4 py-6 sm:px-6;
+  .container-shell {
+    @apply mx-auto w-full max-w-6xl px-4 sm:px-6;
   }
 
-  /* ---- Top bar ---- */
-  .site-header {
-    @apply sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b bg-background/95 py-3.5 backdrop-blur;
+  .hairline-border {
+    border: 1px solid rgba(17, 24, 39, 0.08);
   }
 
-  .brand {
-    @apply flex items-center gap-2.5 text-[15px] font-bold tracking-[-0.01em] text-foreground no-underline;
+  .hairline-strong {
+    border: 1px solid rgba(17, 24, 39, 0.14);
   }
 
-  .brand b {
-    @apply font-bold text-accent;
+  .field-input {
+    @apply h-11 w-full rounded-lg bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground transition-colors duration-150 ease-unslop;
+    border: 1px solid rgba(17, 24, 39, 0.12);
   }
 
-  .brand-mark {
-    @apply grid h-8 w-8 place-items-center rounded-lg bg-accent text-sm font-bold text-accent-foreground;
+  .field-input:hover {
+    border-color: rgba(17, 24, 39, 0.22);
   }
 
-  .header-meta {
-    @apply flex items-center gap-2 text-xs text-muted-foreground sm:gap-3;
+  .field-input:focus {
+    @apply bg-card outline-none ring-2 ring-primary/25;
+    border-color: #2563EB;
   }
 
-  .app-nav {
-    @apply order-3 flex w-full items-center gap-1 overflow-x-auto border-t pt-2.5 pb-0.5 sm:order-none sm:w-auto sm:border-t-0 sm:pt-0 sm:pb-0;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
+  .btn-primary {
+    @apply inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-medium text-primary-foreground shadow-subtle transition-[background-color,transform] duration-150 ease-unslop hover:bg-primary-hover active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60;
   }
 
-  .app-nav::-webkit-scrollbar {
-    display: none;
+  .btn-quiet {
+    @apply inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-card px-4 text-sm font-medium text-foreground transition-colors duration-150 ease-unslop hover:bg-muted;
+    border: 1px solid rgba(17, 24, 39, 0.12);
   }
 
-  .nav-link {
-    @apply shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground no-underline transition-colors hover:bg-muted hover:text-foreground sm:px-3 sm:py-2 sm:text-sm;
+  .mono-tag {
+    @apply inline-flex items-center rounded-md bg-muted px-2 py-1 font-mono text-xs font-medium text-foreground tabular-nums;
   }
 
-  .nav-link--active {
-    @apply bg-muted font-semibold text-foreground;
+  .seg-track {
+    @apply grid grid-cols-2 gap-1 rounded-[10px] bg-muted p-1;
   }
 
-  .language-toggle {
-    @apply inline-flex items-center rounded-full border bg-card p-0.5;
+  .seg-tab {
+    @apply rounded-[6px] px-3 py-2 text-center text-[13px] font-normal text-muted-foreground transition-[background-color,color,box-shadow] duration-150 ease-unslop hover:text-foreground;
   }
 
-  .language-option {
-    @apply rounded-full px-2.5 py-1 text-[11px] font-semibold text-muted-foreground no-underline transition-colors;
+  .seg-tab[aria-selected="true"] {
+    @apply bg-card font-medium text-foreground shadow-subtle;
   }
 
-  .language-option--active {
-    @apply bg-accent text-accent-foreground;
+  .fmt-option {
+    @apply flex cursor-pointer flex-col items-start rounded-lg bg-card px-3 py-2.5 text-left transition-colors duration-150 ease-unslop hover:bg-background;
+    border: 1px solid rgba(17, 24, 39, 0.1);
   }
 
-  .text-button {
-    @apply border-0 bg-transparent p-0 text-xs font-semibold text-accent;
+  .fmt-option[data-selected="true"] {
+    @apply bg-primary-tint;
+    border: 1.5px solid #2563EB;
   }
 
-  /* ---- Headings: no eyebrows, the heading carries its own weight ---- */
-  .eyebrow {
-    @apply hidden;
-  }
-
-  .section-heading {
-    @apply flex flex-wrap items-end justify-between gap-4 pb-2 pt-8 sm:pt-12;
-  }
-
-  .section-heading h2 {
-    @apply mb-0 text-2xl sm:text-3xl;
-  }
-
-  .page-description {
-    @apply mt-2 max-w-2xl text-[15px] leading-7 text-muted-foreground;
-  }
-
-  /* ---- Hero: split — copy left, working panel right ---- */
-  .landing-hero {
-    @apply grid items-center gap-10 py-12 sm:grid-cols-[minmax(0,1.1fr)_minmax(300px,0.9fr)] sm:gap-14 sm:py-20;
-  }
-
-  .landing-hero h1 {
-    @apply max-w-4xl text-4xl font-extrabold leading-[1.08] tracking-[-0.028em] sm:text-5xl lg:text-6xl;
-  }
-
-  .landing-hero h1 em {
-    @apply not-italic text-accent;
-  }
-
-  .hero-lede {
-    @apply mt-5 max-w-xl text-base leading-7 text-muted-foreground sm:text-lg sm:leading-8;
-  }
-
-  .export-shell {
-    @apply grid items-center gap-10 py-10 sm:grid-cols-[minmax(0,1.1fr)_minmax(320px,0.9fr)] sm:gap-14 sm:py-16;
-    border: none !important;
-    background: transparent !important;
-    padding-left: 0 !important;
-    padding-right: 0 !important;
-  }
-
-  .export-copy {
-    @apply min-w-0;
-  }
-
-  .export-copy h1 {
-    @apply max-w-3xl text-4xl font-extrabold leading-[1.06] tracking-[-0.028em] sm:text-5xl lg:text-6xl;
-  }
-
-  .export-copy .hero-lede {
-    @apply mt-5 max-w-xl text-base leading-7 text-muted-foreground sm:text-lg sm:leading-8;
-  }
-
-  /* The hero's right half is the working export panel */
-  .export-panel {
-    @apply rounded-2xl border bg-[hsl(var(--panel))] p-6 sm:p-7;
-  }
-
-  .export-panel h2 {
-    @apply mb-1.5 text-lg font-bold;
-  }
-
-  .export-panel > p {
-    @apply mb-5 text-sm leading-6 text-muted-foreground;
-  }
-
-  .export-form {
-    @apply my-0 grid gap-4 rounded-none border-0 bg-transparent p-0 shadow-none;
-  }
-
-  .export-form > .button--primary {
-    @apply mt-1 w-full;
-  }
-
-  .calendar-mark {
-    @apply hidden;
-  }
-
-  /* ---- Feature rows ---- */
-  .feature-grid {
-    @apply grid gap-4 sm:grid-cols-3 sm:gap-5;
-  }
-
-  .feature-grid article {
-    @apply m-0 rounded-2xl border bg-card p-6 shadow-none;
-  }
-
-  .feature-grid article:last-child {
-    @apply border;
-  }
-
-  .feature-grid h2 {
-    @apply mb-2 text-base font-bold;
-  }
-
-  .feature-grid p {
-    @apply text-sm leading-6 text-muted-foreground;
-  }
-
-  .step {
-    @apply hidden;
-  }
-
-  /* ---- Cards and sections ---- */
-  .section-rule {
-    @apply mb-3 h-px flex-1 bg-border;
-  }
-
-  article, section {
-    @apply my-4 rounded-2xl border bg-card p-6 text-card-foreground shadow-none sm:p-8;
-  }
-
-  .setup-card {
-    @apply max-w-4xl;
-  }
-
-  .setup-card h2, .empty-state h2 {
-    @apply mb-2 text-2xl;
-  }
-
-  .setup-card p:not(.eyebrow), .empty-state p:not(.eyebrow) {
-    @apply max-w-2xl text-sm leading-6 text-muted-foreground;
-  }
-
-  /* ---- Forms ---- */
-  form {
-    @apply my-5 flex flex-wrap items-end gap-3;
-  }
-
-  .export-form {
-    @apply content-start;
-  }
-
-  label {
-    @apply grid gap-1.5 text-xs font-semibold text-muted-foreground;
-  }
-
-  input, button {
-    @apply rounded-lg border bg-card px-3 py-2.5 text-sm text-foreground transition-colors;
-  }
-
-  input:focus, button:focus {
-    @apply outline-none ring-2 ring-accent/40;
-  }
-
-  input {
-    @apply min-h-11;
-  }
-
-  .date-row {
-    @apply grid max-w-none gap-3 sm:grid-cols-2;
-  }
-
-  .date-row input {
-    @apply w-full max-w-full;
-  }
-
-  .credential-grid {
-    @apply mt-0 grid items-stretch gap-4 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)];
-  }
-
-  .export-shell .credential-grid {
-    @apply mt-0;
-  }
-
-  fieldset {
-    @apply min-w-0 max-w-full overflow-hidden rounded-xl border p-4;
-  }
-
-  fieldset input {
-    @apply w-full max-w-full;
-  }
-
-  legend {
-    @apply px-1 text-xs font-bold text-foreground;
-  }
-
-  textarea {
-    @apply min-h-32 w-full rounded-xl border bg-card px-3 py-2.5 text-sm text-foreground;
-  }
-
-  .hint {
-    @apply m-0 text-xs leading-5 text-muted-foreground;
-  }
-
-  .or {
-    @apply m-0 flex items-center justify-center gap-3 text-[11px] font-semibold uppercase tracking-widest text-muted-foreground;
-  }
-
-  .or::before, .or::after {
-    content: "";
-    @apply h-px flex-1 bg-border;
-  }
-
-  @media (min-width: 768px) {
-    .credential-grid .or {
-      @apply h-full flex-col;
-    }
-
-    .credential-grid .or::before, .credential-grid .or::after {
-      @apply h-auto w-px;
-    }
-  }
-
-  .file-dropzone {
-    @apply relative flex min-h-28 cursor-pointer items-center justify-center gap-3 rounded-xl border-2 border-dashed border-border bg-background p-4 text-center transition-all hover:border-accent hover:bg-accent/5;
-  }
-
-  .file-dropzone svg {
-    @apply h-6 w-6 shrink-0 text-accent;
-  }
-
-  .file-dropzone__copy {
-    @apply grid gap-1 text-left;
-  }
-
-  .file-dropzone__copy strong {
-    @apply text-sm font-semibold text-foreground;
-  }
-
-  .file-dropzone__copy small {
-    @apply break-words text-xs font-normal text-muted-foreground;
-  }
-
-  .file-dropzone input[type="file"] {
-    @apply absolute h-px w-px overflow-hidden opacity-0;
-  }
-
-  .file-dropzone:focus-within {
-    @apply border-accent ring-2 ring-accent/30;
-  }
-
-  .file-dropzone--active {
-    @apply border-accent bg-accent/10;
-  }
-
-  /* ---- Buttons: one accent, quiet hierarchy ---- */
-  .button {
-    @apply inline-flex min-h-11 items-center justify-center rounded-lg border px-4 py-2.5 text-sm font-semibold no-underline transition-all;
-  }
-
-  .button--primary {
-    @apply border-accent bg-accent text-accent-foreground shadow-sm hover:bg-accent/90 hover:shadow;
-  }
-
-  .button--secondary {
-    @apply border-border bg-card text-foreground hover:bg-muted;
-  }
-
-  .button--quiet {
-    @apply border-border bg-card text-foreground hover:bg-muted;
-  }
-
-  .button--danger {
-    @apply border-destructive/30 bg-card text-destructive hover:bg-destructive/10;
-  }
-
-  .action-row {
-    @apply flex flex-wrap items-center gap-3;
-  }
-
-  .field-group {
-    @apply grid gap-3 sm:grid-cols-2;
-  }
-
-  /* ---- Sign-in live console (structural; tuned to canon tokens) ---- */
-  .signin-shell {
-    @apply mx-auto flex min-h-[calc(100vh-4.5rem)] max-w-5xl flex-col items-center justify-center px-4 py-8 sm:px-6;
-  }
-
-  .signin-console {
-    @apply w-full max-w-5xl overflow-hidden rounded-2xl border bg-foreground p-3 text-primary-foreground shadow-xl sm:p-4;
-  }
-
-  .signin-console__top, .signin-console__bottom {
-    @apply flex items-center justify-between gap-4 px-1 py-2 font-mono text-[10px] uppercase tracking-[.12em];
-  }
-
-  .signin-console__top {
-    @apply text-primary-foreground/80;
-  }
-
-  .signin-console__top > span:first-child {
-    @apply flex items-center gap-2;
-  }
-
-  .signin-console__lock, .signin-hint {
-    @apply text-primary-foreground/45;
-  }
-
-  .signin-kicker__dot {
-    @apply h-1.5 w-1.5 rounded-full bg-accent shadow-none;
-  }
-
-  .signin-guide-btn {
-    @apply inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border border-primary-foreground/30 bg-primary-foreground/10 font-mono text-[10px] font-bold text-primary-foreground/80 transition-colors hover:border-accent hover:bg-accent hover:text-accent-foreground;
-  }
-
-  .signin-modal {
-    @apply fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm;
-  }
-
-  .signin-modal__dialog {
-    @apply w-full max-w-lg rounded-2xl border border-border bg-card p-6 text-foreground shadow-2xl;
-  }
-
-  .signin-modal__header {
-    @apply flex items-center justify-between border-b pb-3;
-  }
-
-  .signin-modal__header h3 {
-    @apply m-0 text-base font-semibold text-foreground;
-  }
-
-  .signin-modal__close {
-    @apply -mr-2 -mt-2 cursor-pointer border-0 bg-transparent p-2 text-xl font-bold leading-none text-muted-foreground hover:text-foreground;
-  }
-
-  .signin-modal__body {
-    @apply my-4 space-y-3.5 text-xs text-muted-foreground;
-  }
-
-  .signin-modal__item {
-    @apply rounded-xl border border-border/60 bg-muted/40 p-3;
-  }
-
-  .signin-modal__item strong {
-    @apply mb-1 block text-xs font-semibold text-foreground;
-  }
-
-  .signin-modal__footer {
-    @apply flex justify-end pt-2;
-  }
-
-  .signin-frame {
-    @apply relative overflow-hidden rounded-xl border border-primary-foreground/15 bg-black;
-  }
-
-  .signin-frame img {
-    @apply min-h-[20rem] rounded-none bg-black sm:min-h-[36rem];
-  }
-
-  .signin-console__bottom {
-    @apply text-accent;
-  }
-
-  .signin-mobile-bar {
-    @apply mt-3 flex flex-wrap items-center gap-2 border-t border-primary-foreground/15 pt-3;
-  }
-
-  .signin-mobile-input {
-    @apply min-h-9 min-w-[140px] flex-1 rounded-lg border border-primary-foreground/20 bg-background/10 px-2.5 py-1.5 text-xs text-primary-foreground placeholder:text-primary-foreground/40;
-  }
-
-  .signin-mobile-btn {
-    @apply inline-flex min-h-9 cursor-pointer items-center justify-center rounded-lg border border-primary-foreground/30 bg-primary-foreground/10 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-primary-foreground transition-colors hover:border-accent hover:bg-accent hover:text-accent-foreground;
-  }
-
-  .signin-mobile-btn--primary {
-    @apply border-accent bg-accent text-accent-foreground hover:bg-accent/90;
-  }
-
-  #status {
-    @apply truncate;
-  }
-
-  /* ---- Dashboard ---- */
-  .session-card__head, .session-card__links, .session-card__footer {
-    @apply flex flex-wrap items-center justify-between gap-4;
-  }
-
-  .session-card__head h2 {
-    @apply mb-0 text-xl sm:text-2xl;
-  }
-
-  .session-card__links {
-    @apply justify-start py-2;
-  }
-
-  .session-card__error {
-    @apply my-1 text-sm font-medium text-destructive;
-  }
-
-  .session-card__error:empty {
-    @apply my-0 hidden;
-  }
-
-  .session-section {
-    @apply mt-4 border-t pt-4;
-  }
-
-  .session-section h3 {
-    @apply mb-3 text-sm font-bold text-foreground;
-  }
-
-  .session-section form {
-    @apply my-0;
-  }
-
-  .range-form {
-    @apply mb-2 grid gap-3;
-  }
-
-  .status {
-    @apply inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-bold tracking-wide;
-    background: hsl(var(--muted));
-    color: hsl(var(--muted-foreground));
-  }
-
-  .status--active {
-    background: hsl(142 70% 94%);
-    color: hsl(142 72% 26%);
-  }
-
-  .status--pending_login {
-    background: hsl(40 96% 92%);
-    color: hsl(29 80% 32%);
-  }
-
-  .status--needs_human {
-    background: hsl(0 72% 95%);
-    color: hsl(0 66% 40%);
-  }
-
-  .status--operational {
-    background: hsl(142 70% 94%);
-    color: hsl(142 72% 26%);
-  }
-
-  .status--degraded {
-    background: hsl(40 96% 92%);
-    color: hsl(29 80% 32%);
-  }
-
-  .status--unreachable {
-    background: hsl(0 72% 95%);
-    color: hsl(0 66% 40%);
-  }
-
-  .integration {
-    @apply grid gap-2 border-t py-4 text-sm text-muted-foreground;
-  }
-
-  .integration p {
-    @apply m-0;
-  }
-
-  .integration strong {
-    @apply font-semibold text-foreground;
-  }
-
-  .integration form {
-    @apply my-3;
-  }
-
-  .empty-state {
-    @apply border-dashed;
-  }
-
-  .settings-card {
-    @apply max-w-3xl;
-  }
-
-  .summary-grid {
-    @apply grid gap-4 md:grid-cols-3;
-  }
-
-  .summary-grid .summary-item {
-    @apply flex min-h-24 flex-col justify-between rounded-xl border bg-card p-4 shadow-none;
-  }
-
-  .summary-item span {
-    @apply truncate text-xs font-semibold text-muted-foreground;
-  }
-
-  .summary-item strong {
-    @apply text-base font-bold text-foreground;
-  }
-
-  .summary-item small {
-    @apply text-[11px] text-muted-foreground;
-  }
-
-  .managed-session {
-    @apply flex flex-wrap items-center justify-between gap-4 border-t py-4 first:border-t-0;
-  }
-
-  .managed-session strong {
-    @apply text-sm font-semibold;
-  }
-
-  .managed-session p {
-    @apply mt-1 text-sm text-muted-foreground;
-  }
-
-  .text-muted {
-    @apply text-sm leading-6 text-muted-foreground;
-  }
-
-  .danger-zone {
-    @apply border-destructive/30 bg-destructive/5;
-  }
-
-  .danger-zone .text-muted {
-    @apply text-base font-medium leading-7 text-foreground;
-  }
-
-  footer {
-    @apply mt-8 border-t pt-6 text-sm text-muted-foreground;
-  }
-
-  footer a {
-    @apply mr-4 font-medium;
-  }
-
-  code {
-    @apply font-mono;
-  }
-
-  @media (max-width: 640px) {
-    .section-rule {
-      @apply hidden;
-    }
-
-    form label, form input, form .button {
-      @apply w-full;
-    }
-
-    .export-form .file-dropzone {
-      @apply w-full;
-    }
-
-    .export-form .file-dropzone input[type="file"] {
-      @apply w-px;
-    }
-
-    .session-card__links .button {
-      @apply w-full;
-    }
+  .fmt-option[data-selected="true"] .fmt-ext,
+  .fmt-option[data-selected="true"] .fmt-sub {
+    color: #1D4ED8;
   }
 }
 
-.text-muted, small.text-muted, p.text-muted, span.text-muted {
-  color: hsl(var(--muted-foreground)) !important;
-}
-
-input::placeholder, textarea::placeholder {
-  color: hsl(var(--muted-foreground) / 0.75);
-  opacity: 1;
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

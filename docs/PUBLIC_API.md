@@ -64,9 +64,9 @@ authorization. The request body must be JSON and must be at most 1 MiB.
 
 Example:
 
-`{"start":"2026-09-01","end":"2027-01-31","userId":"YOUR_USER_ID","tokenJWT":"YOUR_CURRENT_TOKEN"}`
+`{"start":"2026-09-01","end":"2027-01-31","accessToken":"YOUR_EDUONE_ACCESS_TOKEN","refreshToken":"YOUR_EDUONE_REFRESH_TOKEN"}`
 
-Provide either `bootstrapHtml` or both `userId` and `tokenJWT`. Dates accept
+Provide either `email` and `password`, or `accessToken` (with optional `refreshToken`). Dates accept
 `YYYY-MM-DD` or `DD/MM/YYYY`.
 
 Supported `format` values:
@@ -180,5 +180,5 @@ The source definition lives in `server/api_v1.py`.
 - Browser profiles under `profiles/` are created when an owner signs in through the
   web application and can use much more disk space than the exports. Monitor the
   size of the state directory.
-- Never log `Authorization` headers, `tokenJWT` or `bootstrapHtml`.
+- Never log `Authorization` headers, `password`, `accessToken`, or `refreshToken`.
 - Sync runs left unfinished by a crash or restart are marked as failed at startup.

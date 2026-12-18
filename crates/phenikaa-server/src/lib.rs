@@ -1,15 +1,15 @@
 pub mod api_v1;
+pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod google;
+pub mod login_broker;
+pub(crate) mod pages;
+pub mod rate_limit;
+pub mod session;
 pub mod sync;
 pub mod web;
-
-pub mod pages;
-pub mod portal_login;
-pub mod session;
-pub mod ui;
 
 pub use config::ServerConfig;
 pub use crypto::TokenVault;
