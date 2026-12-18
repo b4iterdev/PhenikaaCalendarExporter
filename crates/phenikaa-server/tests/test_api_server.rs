@@ -631,3 +631,71 @@ async fn test_sync_queue_enforces_cooldown_and_max_size() {
         phenikaa_server::sync::EnqueueOutcome::QueueFull
     );
 }
+
+#[tokio::test]
+async fn test_sync_queue_backs_off_and_pauses_on_rate_limit() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = httpmock::MockServer::start();
+    let _m429 = server.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/v1/student-academics/timetables/calendar-events");
+        then.status(429)
+            .header("Retry-After", "30")
+            .body("Rate limit exceeded");
+    });
+
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.sync_min_delay_ms = 0;
+    config.sync_jitter_ms = 0;
+    config.sync_cooldown_secs = 0;
+    config.sync_backoff_base_secs = 20;
+    config.sync_backoff_max_secs = 120;
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+
+    for idx in 1..=2 {
+        let user = database
+            .get_or_create_user(&format!("rl-u-{idx}"), "RL")
+            .await
+            .unwrap();
+        let sid = format!("rl-s-{idx}");
+        database
+            .create_session(&sid, user.id, "RL", None, None, 24.0)
+            .await
+            .unwrap();
+        let enc = vault.encrypt(&format!("tok-{idx}"));
+        database
+            .update_session_credentials(&sid, &format!("p-{idx}"), &enc, &format!("fp-{idx}"))
+            .await
+            .unwrap();
+    }
+
+    let engine = Arc::new(
+        SyncEngine::new(config, database.clone(), vault, None)
+            .with_eduone_base_url(Some(server.base_url())),
+    );
+    engine.request_sync("rl-s-1").await;
+    engine.request_sync("rl-s-2").await;
+
+    // First job hits 429 -> triggers global backoff and re-enqueues rl-s-1
+    let res = engine.process_next_queued().await.unwrap();
+    assert!(!res.ok);
+    assert!(res.rate_limited);
+
+    // Session must NOT be marked needs_human
+    let sess1 = database.get_session_by_id("rl-s-1").await.unwrap().unwrap();
+    assert_eq!(sess1.status, "active");
+
+    // Queue is paused (Retry-After=30 > base=20) and both sessions remain queued
+    let snap = engine.queue_snapshot().await;
+    assert_eq!(snap.depth, 2);
+    assert!(snap.paused_for_secs.unwrap_or(0) >= 25);
+
+    // Calling process_next_queued while paused must NOT fire rl-s-2
+    assert!(engine.process_next_queued().await.is_none());
+    assert_eq!(_m429.hits(), 1);
+}

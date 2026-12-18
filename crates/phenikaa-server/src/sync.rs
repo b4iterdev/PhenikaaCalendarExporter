@@ -70,6 +70,8 @@ pub struct SyncResult {
     pub events: usize,
     pub refreshed: bool,
     pub detail: String,
+    pub rate_limited: bool,
+    pub retry_after_secs: Option<u64>,
 }
 
 pub fn encode_eduone_credentials(session: &EduOneSession) -> Result<String, serde_json::Error> {
@@ -141,7 +143,6 @@ struct SyncQueueState {
     in_flight: Option<String>,
     last_completed: HashMap<String, Instant>,
     backoff_until: Option<Instant>,
-    #[allow(dead_code)]
     consecutive_rate_limits: u32,
 }
 
@@ -318,7 +319,30 @@ impl SyncEngine {
         {
             let mut state = self.queue.lock().await;
             state.in_flight = None;
-            state.last_completed.insert(job.session_id, Instant::now());
+            if res.rate_limited {
+                state.consecutive_rate_limits = state.consecutive_rate_limits.saturating_add(1);
+                let shift = state.consecutive_rate_limits.saturating_sub(1).min(6);
+                let exp_secs = self
+                    .config
+                    .sync_backoff_base_secs
+                    .saturating_mul(1u64 << shift)
+                    .min(self.config.sync_backoff_max_secs);
+                let pause_secs = res.retry_after_secs.unwrap_or(0).max(exp_secs).max(1);
+                state.backoff_until = Some(Instant::now() + Duration::from_secs(pause_secs));
+                if !state.pending.iter().any(|j| j.session_id == job.session_id) {
+                    state.pending.push_back(job);
+                }
+                tracing::warn!(
+                    "EduOne rate-limited/blocked sync; pausing queue for {pause_secs}s (consecutive={})",
+                    state.consecutive_rate_limits
+                );
+            } else {
+                if res.ok {
+                    state.consecutive_rate_limits = 0;
+                    state.backoff_until = None;
+                }
+                state.last_completed.insert(job.session_id, Instant::now());
+            }
         }
 
         Some(res)
@@ -405,6 +429,8 @@ impl SyncEngine {
                     events: 0,
                     refreshed: false,
                     detail: format!("db error recording run: {e}"),
+                    rate_limited: false,
+                    retry_after_secs: None,
                 };
             }
         };
@@ -432,11 +458,20 @@ impl SyncEngine {
                     events: events.len(),
                     refreshed,
                     detail,
+                    rate_limited: false,
+                    retry_after_secs: None,
                 }
             }
             Err(e) => {
                 let finished_at = Utc::now().to_rfc3339();
                 let detail = e.to_string();
+                let (rate_limited, retry_after_secs) = match &e {
+                    SyncError::Client(phenikaa_core::ClientError::RateLimited {
+                        retry_after_secs,
+                        ..
+                    }) => (true, *retry_after_secs),
+                    _ => (false, None),
+                };
                 let needs_human = matches!(
                     e,
                     SyncError::NeedsHuman(_)
@@ -466,6 +501,8 @@ impl SyncEngine {
                     events: 0,
                     refreshed: false,
                     detail,
+                    rate_limited,
+                    retry_after_secs,
                 }
             }
         }
