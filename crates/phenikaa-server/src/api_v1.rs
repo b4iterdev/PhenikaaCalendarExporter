@@ -32,6 +32,7 @@ pub struct AppState {
     pub sync_engine: Arc<SyncEngine>,
     pub google_service: Option<crate::google::GoogleCalendarService>,
     pub oneshot_limiter: Arc<crate::rate_limit::IpRateLimiter>,
+    pub sessions: crate::session::SignedSessions,
 }
 
 #[derive(Serialize)]
@@ -216,6 +217,17 @@ async fn require_api_auth(
         }
         let _ = state.database.touch_api_token_last_used(&tok.id).await;
         return Ok(tok.owner_user_id);
+    }
+
+    if let Some(uid) =
+        crate::auth::resolve_session_cookie_user(&state.sessions, &state.database, headers).await
+    {
+        if required_scope.ends_with(":write") {
+            if let Err(resp) = crate::web::check_same_origin(headers, &state.config) {
+                return Err(resp);
+            }
+        }
+        return Ok(uid);
     }
 
     if state.config.auth_mode.eq_ignore_ascii_case("disabled") {
@@ -993,6 +1005,50 @@ pub async fn get_session_exports_handler(
     ok_resp(serde_json::json!({ "session_id": id, "exports": files })).into_response()
 }
 
+pub async fn download_session_export_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, filename)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let owner_id = match require_api_auth(&state, &headers, "events:read").await {
+        Ok(uid) => uid,
+        Err(resp) => return resp,
+    };
+    if !is_safe_session_id(&id) {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_id", "invalid session id").into_response();
+    }
+    let content_type = match filename.as_str() {
+        "calendar.ics" => "text/calendar; charset=utf-8",
+        "calendar.xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "calendar.json" => "application/json; charset=utf-8",
+        _ => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_filename",
+                "Allowed filenames: calendar.ics, calendar.xlsx, calendar.json.",
+            )
+            .into_response();
+        }
+    };
+    if let Err(resp) = load_owned_session(&state, &id, owner_id).await {
+        return resp;
+    }
+    let file_path = state.config.exports_dir().join(&id).join(&filename);
+    match tokio::fs::read(&file_path).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            )
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(axum::body::Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => err_resp(StatusCode::NOT_FOUND, "not_found", "Export file not found.").into_response(),
+    }
+}
+
 fn hash_api_token(secret: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(secret.as_bytes());
@@ -1193,6 +1249,7 @@ pub async fn openapi_handler() -> impl IntoResponse {
                 "post": {"summary": "Create API token"}
             },
             "/api/v1/tokens/{id}": {"delete": {"summary": "Revoke API token"}},
+            "/api/v1/tokens/{id}/revoke": {"post": {"summary": "Revoke API token"}},
             "/api/v1/sessions": {
                 "get": {"summary": "List sessions"},
                 "post": {"summary": "Create session"}
@@ -1205,6 +1262,7 @@ pub async fn openapi_handler() -> impl IntoResponse {
             "/api/v1/sessions/{id}/credentials": {"post": {"summary": "Set EduOne credentials"}},
             "/api/v1/sessions/{id}/events": {"get": {"summary": "Get session events"}},
             "/api/v1/sessions/{id}/exports": {"get": {"summary": "List session exports"}},
+            "/api/v1/sessions/{id}/exports/{filename}": {"get": {"summary": "Download session export"}},
             "/api/v1/sessions/{id}/sync": {"post": {"summary": "Trigger sync"}},
             "/api/v1/sessions/{id}/sync_runs": {"get": {"summary": "List sync runs"}},
             "/api/v1/export/one-shot": {"post": {"summary": "One-shot export"}}
@@ -1220,6 +1278,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/me", get(me_handler))
         .route("/tokens", get(list_tokens_handler).post(create_token_handler))
         .route("/tokens/{id}", delete(revoke_token_handler))
+        .route("/tokens/{id}/revoke", post(revoke_token_handler))
         .route("/export/one-shot", post(one_shot_export_handler))
         .route("/sessions", get(list_sessions_handler).post(create_session_handler))
         .route(
@@ -1233,6 +1292,10 @@ pub fn api_router(state: AppState) -> Router {
         .route("/sessions/{id}/sync_runs", get(get_sync_runs_handler))
         .route("/sessions/{id}/events", get(get_session_events_handler))
         .route("/sessions/{id}/exports", get(get_session_exports_handler))
+        .route(
+            "/sessions/{id}/exports/{filename}",
+            get(download_session_export_handler),
+        )
         .route("/google/auth_url", get(google_auth_url_handler))
         .route("/google/callback", get(google_callback_handler))
         .route("/google/disconnect", post(google_disconnect_handler))

@@ -31,6 +31,7 @@ struct WebState {
     database: Database,
     broker: LoginBroker,
     oneshot_limiter: Arc<crate::rate_limit::IpRateLimiter>,
+    sessions: crate::session::SignedSessions,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -138,7 +139,7 @@ fn sanitize_web_interval(val: Option<f64>, fallback: f64) -> f64 {
     safe.clamp(1.0, 168.0)
 }
 
-fn check_same_origin(headers: &HeaderMap, config: &ServerConfig) -> Result<(), Response> {
+pub(crate) fn check_same_origin(headers: &HeaderMap, config: &ServerConfig) -> Result<(), Response> {
     if let Some(sfs) = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
@@ -179,11 +180,7 @@ fn check_same_origin(headers: &HeaderMap, config: &ServerConfig) -> Result<(), R
     Ok(())
 }
 
-async fn require_web_auth(
-    config: &ServerConfig,
-    database: &Database,
-    headers: &HeaderMap,
-) -> Result<i64, Response> {
+async fn require_web_auth(state: &WebState, headers: &HeaderMap) -> Result<i64, Response> {
     if let Some(auth_hdr) = headers.get(header::AUTHORIZATION) {
         let auth = auth_hdr.to_str().unwrap_or("");
         if let Some(secret) = auth.strip_prefix("Bearer ").map(str::trim) {
@@ -192,8 +189,8 @@ async fn require_web_auth(
                 use sha2::Digest;
                 hasher.update(secret.as_bytes());
                 let hash = hex::encode(hasher.finalize());
-                if let Ok(Some(tok)) = database.get_active_api_token_by_hash(&hash).await {
-                    let _ = database.touch_api_token_last_used(&tok.id).await;
+                if let Ok(Some(tok)) = state.database.get_active_api_token_by_hash(&hash).await {
+                    let _ = state.database.touch_api_token_last_used(&tok.id).await;
                     return Ok(tok.owner_user_id);
                 }
             }
@@ -201,15 +198,41 @@ async fn require_web_auth(
         return Err((StatusCode::UNAUTHORIZED, "Invalid authentication credentials").into_response());
     }
 
-    if config.auth_mode.eq_ignore_ascii_case("disabled") {
-        let user = database
+    if let Some(uid) =
+        crate::auth::resolve_session_cookie_user(&state.sessions, &state.database, headers).await
+    {
+        return Ok(uid);
+    }
+
+    if state.config.auth_mode.eq_ignore_ascii_case("disabled") {
+        let user = state
+            .database
             .get_or_create_user("local-workspace", "Phenikaa Student")
             .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response())?;
+            .map_err(|_| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+            })?;
         return Ok(user.id);
     }
 
     Err((StatusCode::UNAUTHORIZED, "Authentication required").into_response())
+}
+
+async fn require_web_page_auth(state: &WebState, headers: &HeaderMap) -> Result<i64, Response> {
+    match require_web_auth(state, headers).await {
+        Ok(uid) => Ok(uid),
+        Err(resp) => {
+            let wants_html = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|a| a.contains("text/html"));
+            if wants_html && resp.status() == StatusCode::UNAUTHORIZED {
+                Err(Redirect::to("/auth/login").into_response())
+            } else {
+                Err(resp)
+            }
+        }
+    }
 }
 
 fn html_response(html: String) -> Response {
@@ -1245,7 +1268,7 @@ async fn dashboard_handler(
     headers: HeaderMap,
     Query(q): Query<PageQuery>,
 ) -> Response {
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_page_auth(&state, &headers).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -1287,7 +1310,7 @@ async fn create_dashboard_session_handler(
     if let Err(resp) = check_same_origin(&headers, &state.config) {
         return resp;
     }
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_auth(&state, &headers).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -1332,7 +1355,7 @@ async fn update_dashboard_session_settings_handler(
     if let Err(resp) = check_same_origin(&headers, &state.config) {
         return resp;
     }
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_auth(&state, &headers).await {
         Ok(uid) => uid,
         Err(resp) => return resp,
     };
@@ -1373,7 +1396,7 @@ async fn developers_handler(
     headers: HeaderMap,
     Query(q): Query<PageQuery>,
 ) -> Response {
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_page_auth(&state, &headers).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -1405,7 +1428,7 @@ async fn settings_handler(
     headers: HeaderMap,
     Query(q): Query<PageQuery>,
 ) -> Response {
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_page_auth(&state, &headers).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -1442,7 +1465,7 @@ async fn delete_account_handler(
     if let Err(resp) = check_same_origin(&headers, &state.config) {
         return resp;
     }
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_auth(&state, &headers).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -1476,7 +1499,7 @@ async fn session_login_portal_handler(
     headers: HeaderMap,
     Query(q): Query<PageQuery>,
 ) -> Response {
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_auth(&state, &headers).await {
         Ok(uid) => uid,
         Err(resp) => return resp,
     };
@@ -1500,7 +1523,7 @@ async fn session_login_status_handler(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_auth(&state, &headers).await {
         Ok(uid) => uid,
         Err(resp) => return resp,
     };
@@ -1521,7 +1544,7 @@ async fn session_login_event_handler(
     if let Err(resp) = check_same_origin(&headers, &state.config) {
         return resp;
     }
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_auth(&state, &headers).await {
         Ok(uid) => uid,
         Err(resp) => return resp,
     };
@@ -1545,7 +1568,7 @@ async fn session_login_stream_handler(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_auth(&state, &headers).await {
         Ok(uid) => uid,
         Err(resp) => return resp,
     };
@@ -1856,7 +1879,7 @@ async fn download_export_handler(
     headers: HeaderMap,
     Path((session_id, filename)): Path<(String, String)>,
 ) -> Response {
-    let owner_id = match require_web_auth(&state.config, &state.database, &headers).await {
+    let owner_id = match require_web_auth(&state, &headers).await {
         Ok(uid) => uid,
         Err(resp) => return resp,
     };
@@ -1914,12 +1937,16 @@ pub fn create_app(
         config.oneshot_rate_limit_window_secs,
     ));
 
+    let cookie_secret = crate::auth::load_or_create_cookie_secret(&config.state_dir);
+    let signed_sessions = crate::session::SignedSessions::new(cookie_secret);
+
     let app_state = AppState {
         config: config.clone(),
         database,
         sync_engine,
         google_service,
         oneshot_limiter: oneshot_limiter.clone(),
+        sessions: signed_sessions.clone(),
     };
 
     let broker = LoginBroker::new(
@@ -1934,6 +1961,24 @@ pub fn create_app(
         database: app_state.database.clone(),
         broker,
         oneshot_limiter,
+        sessions: signed_sessions.clone(),
+    };
+
+    let auth_state = crate::auth::AuthState {
+        config: config.clone(),
+        database: app_state.database.clone(),
+        sessions: signed_sessions,
+        vault: app_state.sync_engine.vault().clone(),
+        google_config: if config.google_oauth_configured() {
+            Some(crate::google::GoogleOAuthConfig {
+                client_id: config.google_client_id.clone(),
+                client_secret: config.google_client_secret.clone(),
+                redirect_uri: config.google_redirect_uri.clone(),
+            })
+        } else {
+            None
+        },
+        http: reqwest::Client::new(),
     };
 
     let static_dir = std::env::current_dir()
@@ -1959,6 +2004,20 @@ pub fn create_app(
         .route("/export/download", post(one_shot_download_handler))
         .with_state(web_state);
 
+    let auth_routes = Router::new()
+        .route("/auth/login", get(crate::auth::start_login_handler))
+        .route("/auth/callback", get(crate::auth::finish_oidc_login_handler))
+        .route(
+            "/auth/google/callback",
+            get(crate::auth::finish_google_login_handler),
+        )
+        .route("/auth/logout", post(crate::auth::logout_handler))
+        .route(
+            "/auth/google/authorize",
+            get(crate::auth::start_calendar_oauth_handler),
+        )
+        .with_state(auth_state);
+
     Router::new()
         .route("/", get(root_handler))
         .route("/healthz", get(|| async { Json(serde_json::json!({ "ok": true })) }))
@@ -1966,6 +2025,7 @@ pub fn create_app(
         .route("/privacy", get(privacy_handler))
         .route("/terms", get(terms_handler))
         .route("/language", get(language_handler))
+        .merge(auth_routes)
         .merge(web_state_routes)
         .nest("/api/v1", api_router(app_state))
         .nest_service("/static", ServeDir::new(static_dir))

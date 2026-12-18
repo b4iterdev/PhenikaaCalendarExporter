@@ -1035,3 +1035,160 @@ async fn test_oneshot_endpoints_enforce_per_ip_rate_limit() {
     let res4 = app.clone().oneshot(req4).await.unwrap();
     assert_eq!(res4.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn test_browser_cookie_auth_logout_export_download_and_token_revoke_alias() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.state_dir = temp.path().to_path_buf();
+    config.auth_mode = "oidc".to_string();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let user = database
+        .get_or_create_user("oidc:alice", "Alice Student")
+        .await
+        .unwrap();
+    database
+        .create_session("alice-sess", user.id, "Alice", None, None, 24.0)
+        .await
+        .unwrap();
+
+    let export_dir = config.exports_dir().join("alice-sess");
+    std::fs::create_dir_all(&export_dir).unwrap();
+    std::fs::write(export_dir.join("calendar.ics"), "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
+        .unwrap();
+
+    let engine = Arc::new(SyncEngine::new(config.clone(), database.clone(), vault, None));
+    let app = create_app(config.clone(), database.clone(), engine, None);
+
+    // 1. Unauthenticated browser HTML request to /dashboard redirects to /auth/login
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard")
+                .header("accept", "text/html,application/xhtml+xml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get("location").unwrap(), "/auth/login");
+
+    // 2. Mint a signed phenikaa_session cookie using the persisted cookie.secret
+    let secret = phenikaa_server::auth::load_or_create_cookie_secret(&config.state_dir);
+    let signer = phenikaa_server::session::SignedSessions::new(secret);
+    let mut claims = serde_json::Map::new();
+    claims.insert("sub".into(), serde_json::json!(user.oidc_sub));
+    claims.insert("name".into(), serde_json::json!(user.display_name));
+    claims.insert("auth_mode".into(), serde_json::json!("oidc"));
+    let cookie_val = signer.create(&claims, Some(3600));
+    let cookie_hdr = format!("phenikaa_session={cookie_val}");
+
+    // 3. Authenticated /dashboard returns 200 OK
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard")
+                .header("cookie", &cookie_hdr)
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 4. API v1 export download works with cookie auth and blocks disallowed filenames
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sessions/alice-sess/exports/calendar.ics")
+                .header("cookie", &cookie_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("BEGIN:VCALENDAR"));
+
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sessions/alice-sess/exports/secret.txt")
+                .header("cookie", &cookie_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Create token via cookie auth, then revoke via POST /api/v1/tokens/{id}/revoke alias
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tokens")
+                .header("cookie", &cookie_hdr)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"cli","scopes":["sessions:read"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let token_id = created["data"]["id"].as_str().unwrap().to_string();
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tokens/{token_id}/revoke"))
+                .header("cookie", &cookie_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 6. POST /auth/logout clears the cookie and redirects to /
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/logout")
+                .header("cookie", &cookie_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get("location").unwrap(), "/");
+    let set_cookie = res
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains("phenikaa_session="));
+    assert!(set_cookie.contains("Max-Age=0"));
+}

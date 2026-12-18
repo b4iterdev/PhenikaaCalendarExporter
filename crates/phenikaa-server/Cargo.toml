@@ -6,8 +6,7 @@ description = "Web server and calendar synchronization service for Phenikaa"
 
 [dependencies]
 phenikaa-core = { path = "../phenikaa-core" }
-axum = { version = "0.8", features = ["multipart"] }
-zip = { version = "2.6", default-features = false, features = ["deflate"] }
+axum = "0.8"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "cors", "trace", "set-header"] }
 tokio = { version = "1", features = ["full"] }
