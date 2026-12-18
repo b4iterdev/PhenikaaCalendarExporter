@@ -5,8 +5,9 @@ pub mod models;
 pub mod xlsx;
 
 pub use client::{
-    convert_eduone_events, export_calendar_files, fetch_calendar, fetch_student_profile,
-    login_with_credentials, wait_for_outbound_slot, ClientError, RawEduOneEvent,
+    configure_outbound_pacing, convert_eduone_events, export_calendar_files, fetch_calendar,
+    fetch_student_profile, login_with_credentials, wait_for_outbound_slot, ClientError,
+    RawEduOneEvent,
 };
 pub use crypto::{
     CryptoError, EduOneSession, API_BASE_URL, API_VERSION_PATH, CALENDAR_EVENTS_PATH,

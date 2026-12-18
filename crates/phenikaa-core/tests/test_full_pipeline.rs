@@ -265,3 +265,60 @@ fn test_xlsx_export() {
     assert!(xlsx_file.exists());
     assert!(xlsx_file.metadata().unwrap().len() > 1000);
 }
+
+#[tokio::test]
+async fn test_fetch_calendar_returns_rate_limited_with_retry_after() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = MockServer::start();
+
+    let _m429 = server.mock(|when, then| {
+        when.method(GET)
+            .path("/api/v1/student-academics/timetables/calendar-events");
+        then.status(429)
+            .header("Retry-After", "45")
+            .body("Too Many Requests");
+    });
+
+    let mut session = EduOneSession::new("tok-1");
+    let start = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+    let end = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
+    let err = fetch_calendar(&mut session, start, end, Some(&server.base_url()), None)
+        .await
+        .unwrap_err();
+
+    match err {
+        phenikaa_core::ClientError::RateLimited {
+            status,
+            retry_after_secs,
+            ..
+        } => {
+            assert_eq!(status, 429);
+            assert_eq!(retry_after_secs, Some(45));
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_fetch_calendar_treats_403_waf_block_as_rate_limited() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = MockServer::start();
+
+    let _m403 = server.mock(|when, then| {
+        when.method(GET)
+            .path("/api/v1/student-academics/timetables/calendar-events");
+        then.status(403).body("Access denied by firewall");
+    });
+
+    let mut session = EduOneSession::new("tok-1");
+    let start = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+    let end = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
+    let err = fetch_calendar(&mut session, start, end, Some(&server.base_url()), None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        phenikaa_core::ClientError::RateLimited { status: 403, .. }
+    ));
+}

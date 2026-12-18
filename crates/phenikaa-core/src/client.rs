@@ -24,7 +24,9 @@ use tokio::sync::Mutex;
 
 static LAST_REQUEST_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
 static RATE_LIMIT_MUTEX: Mutex<()> = Mutex::const_new(());
-const MIN_OUTBOUND_INTERVAL_MS: u64 = 1000;
+static OUTBOUND_MIN_INTERVAL_MS: AtomicU64 = AtomicU64::new(2000);
+static OUTBOUND_JITTER_MS: AtomicU64 = AtomicU64::new(500);
+static JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_EVENT_TYPES: [&str; 3] = ["study", "exam", "experience"];
 
 static PERIOD_NUM_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)").unwrap());
@@ -43,6 +45,12 @@ pub enum ClientError {
     Http(#[from] reqwest::Error),
     #[error("EduOne session expired; sign in again and refresh your tokens")]
     SessionExpired,
+    #[error("EduOne rate-limited or blocked request (HTTP {status}): {body}")]
+    RateLimited {
+        status: u16,
+        retry_after_secs: Option<u64>,
+        body: String,
+    },
     #[error("EduOne API returned HTTP {0}: {1}")]
     HttpStatus(u16, String),
     #[error("EduOne API error: {0}")]
@@ -55,15 +63,45 @@ pub enum ClientError {
     Io(#[from] std::io::Error),
 }
 
+pub fn configure_outbound_pacing(min_interval_ms: u64, jitter_ms: u64) {
+    OUTBOUND_MIN_INTERVAL_MS.store(min_interval_ms, Ordering::SeqCst);
+    OUTBOUND_JITTER_MS.store(jitter_ms, Ordering::SeqCst);
+}
+
+fn compute_jitter_ms(max_jitter_ms: u64) -> u64 {
+    if max_jitter_ms == 0 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos ^ seq.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    mixed % (max_jitter_ms + 1)
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
 pub async fn wait_for_outbound_slot() {
     let _guard = RATE_LIMIT_MUTEX.lock().await;
+    let min_interval_ms = OUTBOUND_MIN_INTERVAL_MS.load(Ordering::SeqCst);
+    let jitter_ms = OUTBOUND_JITTER_MS.load(Ordering::SeqCst);
+    let required_gap = min_interval_ms.saturating_add(compute_jitter_ms(jitter_ms));
+
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
     let last = LAST_REQUEST_TIMESTAMP.load(Ordering::SeqCst);
-    if now < last + MIN_OUTBOUND_INTERVAL_MS {
-        let sleep_ms = (last + MIN_OUTBOUND_INTERVAL_MS) - now;
+    if required_gap > 0 && last > 0 && now < last.saturating_add(required_gap) {
+        let sleep_ms = last.saturating_add(required_gap) - now;
         tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
     }
     let after_now = std::time::SystemTime::now()
@@ -683,6 +721,7 @@ pub async fn fetch_student_profile(
         .build()?;
 
     let profile_url = format!("{base}{PROFILE_INFOS_API_PATH}");
+    wait_for_outbound_slot().await;
     if let Ok(resp) = client.get(&profile_url).send().await {
         if resp.status().is_success() {
             apply_rotated_tokens(resp.headers(), session);
@@ -702,6 +741,7 @@ pub async fn fetch_student_profile(
     }
 
     let me_url = format!("{base}{USERS_ME_API_PATH}");
+    wait_for_outbound_slot().await;
     if let Ok(resp) = client.get(&me_url).send().await {
         if resp.status().is_success() {
             apply_rotated_tokens(resp.headers(), session);
@@ -757,6 +797,15 @@ pub async fn login_with_credentials(
     let status = response.status();
     if status.as_u16() == 401 {
         return Err(ClientError::SessionExpired);
+    }
+    if matches!(status.as_u16(), 403 | 429 | 503) {
+        let retry_after_secs = parse_retry_after(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        return Err(ClientError::RateLimited {
+            status: status.as_u16(),
+            retry_after_secs,
+            body,
+        });
     }
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();
@@ -844,6 +893,15 @@ pub async fn fetch_calendar(
     let status = response.status();
     if status.as_u16() == 401 {
         return Err(ClientError::SessionExpired);
+    }
+    if matches!(status.as_u16(), 403 | 429 | 503) {
+        let retry_after_secs = parse_retry_after(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        return Err(ClientError::RateLimited {
+            status: status.as_u16(),
+            retry_after_secs,
+            body,
+        });
     }
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();
