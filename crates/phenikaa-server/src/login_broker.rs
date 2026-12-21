@@ -244,7 +244,8 @@ impl LoginBroker {
             .await;
 
             match res {
-                Ok(captured) => {
+                Ok(mut captured) => {
+                    let _ = phenikaa_core::ensure_student_token(&mut captured, None, None).await;
                     match encode_eduone_credentials(&captured) {
                         Ok(stored) => {
                             let encrypted = vault.encrypt(&stored);
