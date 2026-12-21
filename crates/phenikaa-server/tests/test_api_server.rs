@@ -455,6 +455,82 @@ async fn test_csrf_open_redirect_and_oauth_state_security() {
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Forged /auth/google/callback state rejected
+    let req = Request::builder()
+        .uri("/auth/google/callback?code=fake&state=forged-state")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_auth_google_callback_handles_calendar_oauth_state() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "disabled".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost:8416/auth/google/callback".to_string();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let user = database
+        .get_or_create_user("local-workspace", "Phenikaa Student")
+        .await
+        .unwrap();
+    let sess = database
+        .create_session("cal-sess", user.id, "Calendar", None, None, 24.0)
+        .await
+        .unwrap();
+    let google = phenikaa_server::GoogleCalendarService::new(
+        phenikaa_server::GoogleOAuthConfig {
+            client_id: config.google_client_id.clone(),
+            client_secret: config.google_client_secret.clone(),
+            redirect_uri: config.google_redirect_uri.clone(),
+        },
+        database.clone(),
+        vault.clone(),
+    );
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault,
+        Some(google.clone()),
+    ));
+    let app = create_app(config, database.clone(), sync_engine, Some(google));
+
+    // Create a valid calendar OAuth state (as /api/v1/google/auth_url or /auth/google/authorize does)
+    let oauth_state = "valid-calendar-oauth-state-token";
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    database
+        .create_oauth_state(oauth_state, &sess.id, user.id, &expires_at)
+        .await
+        .unwrap();
+
+    // User cancels consent on Google -> should redirect cleanly to /dashboard (not 400 "invalid Google login callback")
+    let req = Request::builder()
+        .uri(format!(
+            "/auth/google/callback?state={oauth_state}&error=access_denied"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get("location").unwrap(), "/dashboard");
+
+    // State was single-use: replaying it must fail with 400
+    let req = Request::builder()
+        .uri(format!(
+            "/auth/google/callback?state={oauth_state}&error=access_denied"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

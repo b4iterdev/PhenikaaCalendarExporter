@@ -1,10 +1,11 @@
 use crate::config::ServerConfig;
 use crate::crypto::TokenVault;
 use crate::db::Database;
-use crate::google::{authorization_url, GoogleOAuthConfig};
+use crate::google::{authorization_url, GoogleCalendarService, GoogleOAuthConfig};
 use crate::session::{
     pkce_challenge, random_token, SignedSessions, APP_COOKIE, GOOGLE_OAUTH_COOKIE,
 };
+use crate::sync::{SyncEngine, SyncReason};
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -14,6 +15,7 @@ use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const LOGIN_SCOPE: &str =
     "openid email profile https://www.googleapis.com/auth/calendar.app.created";
@@ -28,6 +30,8 @@ pub struct AuthState {
     pub sessions: SignedSessions,
     pub vault: TokenVault,
     pub google_config: Option<GoogleOAuthConfig>,
+    pub google_service: Option<GoogleCalendarService>,
+    pub sync_engine: Arc<SyncEngine>,
     pub http: reqwest::Client,
 }
 
@@ -426,6 +430,43 @@ async fn verify_google_id_token(
     Ok(data.claims)
 }
 
+async fn finish_calendar_oauth_callback(
+    state: &AuthState,
+    headers: &HeaderMap,
+    query: &CallbackQuery,
+    session_id: String,
+    owner_id: i64,
+) -> Response {
+    if let Some(current_uid) =
+        resolve_session_cookie_user(&state.sessions, &state.database, headers).await
+    {
+        if current_uid != owner_id {
+            return html_err(StatusCode::FORBIDDEN, "Google Calendar session mismatch");
+        }
+    }
+    if query.error.is_some() {
+        return redirect("/dashboard", &[]);
+    }
+    let Some(code) = query.code.as_deref().filter(|c| !c.is_empty()) else {
+        return redirect("/dashboard", &[]);
+    };
+    let Some(gsync) = &state.google_service else {
+        return html_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Google Calendar OAuth is not configured",
+        );
+    };
+    if let Err(err) = gsync.exchange_code(&session_id, code).await {
+        tracing::error!("google calendar oauth exchange failed: {err}");
+        return html_err(StatusCode::BAD_GATEWAY, "Google OAuth token exchange failed");
+    }
+    let _ = state
+        .sync_engine
+        .request_sync_with_reason(&session_id, SyncReason::OAuthCallback)
+        .await;
+    redirect("/dashboard", &[])
+}
+
 pub async fn finish_google_login_handler(
     State(state): State<AuthState>,
     headers: HeaderMap,
@@ -437,17 +478,34 @@ pub async fn finish_google_login_handler(
             "Google login is not configured",
         );
     };
-    let Some(transaction) =
-        cookie_value(&headers, GOOGLE_OAUTH_COOKIE).and_then(|c| state.sessions.verify(&c))
-    else {
+    let got_state = query.state.as_deref().unwrap_or("");
+    let login_tx = cookie_value(&headers, GOOGLE_OAUTH_COOKIE)
+        .and_then(|c| state.sessions.verify(&c))
+        .filter(|tx| tx.get("purpose").and_then(|v| v.as_str()) == Some("google_login"));
+
+    let login_state_matches = login_tx
+        .as_ref()
+        .and_then(|tx| tx.get("state").and_then(|v| v.as_str()))
+        .is_some_and(|expected| expected == got_state);
+
+    if !login_state_matches && !got_state.is_empty() {
+        match state.database.consume_oauth_state(got_state).await {
+            Ok(Some((session_id, owner_id))) => {
+                return finish_calendar_oauth_callback(&state, &headers, &query, session_id, owner_id)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!("consume_oauth_state db error: {err}");
+                return html_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
+            }
+        }
+    }
+
+    let Some(transaction) = login_tx else {
         return html_err(StatusCode::BAD_REQUEST, "invalid Google login callback");
     };
-    if transaction.get("purpose").and_then(|v| v.as_str()) != Some("google_login") {
-        return html_err(StatusCode::BAD_REQUEST, "invalid Google login callback");
-    }
-    let expected_state = transaction.get("state").and_then(|v| v.as_str()).unwrap_or("");
-    let got_state = query.state.as_deref().unwrap_or("");
-    if expected_state != got_state || query.error.is_some() {
+    if !login_state_matches || query.error.is_some() {
         return redirect("/", &[clear_cookie(&state.config, GOOGLE_OAUTH_COOKIE)]);
     }
     let Some(code) = query.code.as_deref() else {
