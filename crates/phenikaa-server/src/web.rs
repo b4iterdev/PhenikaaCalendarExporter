@@ -2052,9 +2052,14 @@ pub fn create_app(
         http: reqwest::Client::new(),
     };
 
-    let static_dir = std::env::current_dir()
-        .map(|p| p.join("server/static"))
-        .unwrap_or_else(|_| "server/static".into());
+    let static_dir = std::env::var_os("PHENIKAA_STATIC_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| p.join("server/static"))
+                .unwrap_or_else(|_| "server/static".into())
+        });
 
     let web_state_routes = Router::new()
         .route("/dashboard", get(dashboard_handler))

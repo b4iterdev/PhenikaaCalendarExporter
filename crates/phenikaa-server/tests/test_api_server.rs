@@ -1198,3 +1198,43 @@ async fn test_browser_cookie_auth_logout_export_download_and_token_revoke_alias(
     assert!(set_cookie.contains("phenikaa_session="));
     assert!(set_cookie.contains("Max-Age=0"));
 }
+
+#[tokio::test]
+async fn test_static_dir_env_override() {
+    let temp = tempdir().unwrap();
+    let static_dir = temp.path().join("custom_static");
+    std::fs::create_dir_all(&static_dir).unwrap();
+    std::fs::write(static_dir.join("styles.css"), b"body{color:#2563eb}").unwrap();
+
+    let mut config = ServerConfig::default();
+    config.auth_mode = "disabled".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(config.clone(), database.clone(), vault, None));
+
+    let prev = std::env::var_os("PHENIKAA_STATIC_DIR");
+    unsafe { std::env::set_var("PHENIKAA_STATIC_DIR", &static_dir); }
+    let app = create_app(config, database, sync_engine, None);
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var("PHENIKAA_STATIC_DIR", v),
+            None => std::env::remove_var("PHENIKAA_STATIC_DIR"),
+        }
+    }
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/static/styles.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"body{color:#2563eb}");
+}
