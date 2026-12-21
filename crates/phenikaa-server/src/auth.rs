@@ -79,7 +79,7 @@ fn set_cookie(config: &ServerConfig, name: &str, value: &str, max_age: i64) -> S
     format!("{name}={value}; HttpOnly; {secure}SameSite=Lax; Path=/; Max-Age={max_age}")
 }
 
-fn clear_cookie(config: &ServerConfig, name: &str) -> String {
+pub(crate) fn clear_cookie(config: &ServerConfig, name: &str) -> String {
     let secure = cookie_attr_secure(config);
     format!("{name}=; HttpOnly; {secure}SameSite=Lax; Path=/; Max-Age=0")
 }

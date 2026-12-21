@@ -26,12 +26,52 @@ pub const ALLOWED_SCOPES: &[&str] = &[
 ];
 
 #[derive(Clone)]
+pub struct TokenRateLimiter {
+    limit: usize,
+    window: std::time::Duration,
+    buckets: Arc<std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>>>,
+}
+
+impl TokenRateLimiter {
+    pub fn new(limit: usize, window_secs: u64) -> Self {
+        Self {
+            limit,
+            window: std::time::Duration::from_secs(window_secs),
+            buckets: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    pub fn check(&self, key: &str) -> Result<(), u64> {
+        let now = std::time::Instant::now();
+        let mut map = self.buckets.lock().unwrap();
+        let q = map.entry(key.to_string()).or_default();
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= self.window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= self.limit {
+            let wait = q
+                .front()
+                .map(|&f| self.window.saturating_sub(now.duration_since(f)).as_secs().max(1))
+                .unwrap_or(1);
+            return Err(wait);
+        }
+        q.push_back(now);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub config: ServerConfig,
     pub database: Database,
     pub sync_engine: Arc<SyncEngine>,
     pub google_service: Option<crate::google::GoogleCalendarService>,
     pub oneshot_limiter: Arc<crate::rate_limit::IpRateLimiter>,
+    pub token_limiter: TokenRateLimiter,
     pub sessions: crate::session::SignedSessions,
 }
 
@@ -214,6 +254,18 @@ async fn require_api_auth(
                 "API token lacks the required scope for this operation.",
             )
             .into_response());
+        }
+        if let Err(wait) = state.token_limiter.check(&tok.id) {
+            let mut resp = err_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "API token rate limit exceeded. Please slow down.",
+            )
+            .into_response();
+            if let Ok(val) = axum::http::HeaderValue::from_str(&wait.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Err(resp);
         }
         let _ = state.database.touch_api_token_last_used(&tok.id).await;
         return Ok(tok.owner_user_id);

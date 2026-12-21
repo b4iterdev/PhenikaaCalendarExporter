@@ -224,6 +224,37 @@ impl GoogleCalendarService {
         Ok(())
     }
 
+    pub async fn hide_or_delete_calendar(
+        &self,
+        session_id: &str,
+        delete: bool,
+    ) -> Result<(), GoogleError> {
+        let Some(conn) = self.database.get_google_connection(session_id).await? else {
+            return Ok(());
+        };
+        let Some(cal_id) = conn.calendar_id.clone() else {
+            return Ok(());
+        };
+        let access_token = self.get_valid_access_token(session_id, &conn).await?;
+        if delete {
+            let url = format!("{}/{}", self.calendars_base_url, encode_path_segment(&cal_id));
+            let _ = self.client.delete(&url).bearer_auth(&access_token).send().await;
+        } else {
+            let url = format!(
+                "https://www.googleapis.com/calendar/v3/users/me/calendarList/{}",
+                encode_path_segment(&cal_id)
+            );
+            let _ = self
+                .client
+                .patch(&url)
+                .bearer_auth(&access_token)
+                .json(&serde_json::json!({ "hidden": true, "selected": false }))
+                .send()
+                .await;
+        }
+        Ok(())
+    }
+
     pub fn with_calendars_url(mut self, url: String) -> Self {
         self.calendars_base_url = url;
         self

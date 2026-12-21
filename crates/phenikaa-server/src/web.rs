@@ -30,6 +30,7 @@ struct WebState {
     config: ServerConfig,
     database: Database,
     broker: LoginBroker,
+    google_service: Option<crate::google::GoogleCalendarService>,
     oneshot_limiter: Arc<crate::rate_limit::IpRateLimiter>,
     sessions: crate::session::SignedSessions,
 }
@@ -140,44 +141,53 @@ fn sanitize_web_interval(val: Option<f64>, fallback: f64) -> f64 {
 }
 
 pub(crate) fn check_same_origin(headers: &HeaderMap, config: &ServerConfig) -> Result<(), Response> {
-    if let Some(sfs) = headers
+    let sfs = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
-    {
+        .map(str::trim);
+    if let Some(sfs) = sfs {
         if sfs.eq_ignore_ascii_case("cross-site") {
             return Err((StatusCode::FORBIDDEN, "Cross-site request blocked").into_response());
         }
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let origin_host = reqwest::Url::parse(origin)
-            .ok()
-            .and_then(|u| {
+    let expected_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| {
+            reqwest::Url::parse(&config.base_url).ok().and_then(|u| {
                 u.host_str().map(|h| match u.port() {
                     Some(p) => format!("{h}:{p}"),
                     None => h.to_string(),
                 })
-            });
-        let expected_host = headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .or_else(|| {
-                reqwest::Url::parse(&config.base_url).ok().and_then(|u| {
-                    u.host_str().map(|h| match u.port() {
-                        Some(p) => format!("{h}:{p}"),
-                        None => h.to_string(),
-                    })
-                })
-            });
-        if let (Some(oh), Some(eh)) = (origin_host, expected_host) {
-            if !oh.eq_ignore_ascii_case(&eh) {
+            })
+        });
+    let candidate = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| headers.get(header::REFERER).and_then(|v| v.to_str().ok()));
+    if let Some(raw) = candidate {
+        let cand_host = reqwest::Url::parse(raw).ok().and_then(|u| {
+            u.host_str().map(|h| match u.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h.to_string(),
+            })
+        });
+        if let (Some(ch), Some(eh)) = (cand_host, expected_host) {
+            if !ch.eq_ignore_ascii_case(&eh) {
                 return Err((StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response());
             }
-        } else {
-            return Err((StatusCode::FORBIDDEN, "Invalid Origin header").into_response());
+            return Ok(());
         }
+        return Err((StatusCode::FORBIDDEN, "Invalid Origin or Referer header").into_response());
     }
-    Ok(())
+    if matches!(sfs, Some(v) if v.eq_ignore_ascii_case("same-origin") || v.eq_ignore_ascii_case("same-site") || v.eq_ignore_ascii_case("none")) {
+        return Ok(());
+    }
+    if config.auth_mode.eq_ignore_ascii_case("disabled") {
+        return Ok(());
+    }
+    Err((StatusCode::FORBIDDEN, "Missing Origin or Referer header").into_response())
 }
 
 async fn require_web_auth(state: &WebState, headers: &HeaderMap) -> Result<i64, Response> {
@@ -1472,12 +1482,26 @@ async fn delete_account_handler(
     if form.confirmation.trim() != "DELETE" {
         return (StatusCode::BAD_REQUEST, "Type DELETE to confirm account deletion").into_response();
     }
+    let cal_action = form
+        .calendar_action
+        .as_deref()
+        .unwrap_or("keep")
+        .trim()
+        .to_ascii_lowercase();
     let sessions = state
         .database
         .list_sessions_by_owner(owner_id)
         .await
         .unwrap_or_default();
     for s in &sessions {
+        if let Some(gs) = &state.google_service {
+            if cal_action == "delete" || cal_action == "hide" {
+                let _ = gs
+                    .hide_or_delete_calendar(&s.id, cal_action == "delete")
+                    .await;
+            }
+            let _ = gs.revoke_and_disconnect(&s.id).await;
+        }
         if !s.id.contains('/') && !s.id.contains('\\') && !s.id.contains("..") {
             let dir = state.config.exports_dir().join(&s.id);
             if dir.exists() {
@@ -1490,7 +1514,19 @@ async fn delete_account_handler(
         }
     }
     let _ = state.database.delete_user(owner_id).await;
-    Redirect::to("/settings").into_response()
+    let target = if state.config.auth_mode.eq_ignore_ascii_case("disabled") {
+        "/settings"
+    } else {
+        "/"
+    };
+    let mut resp = Redirect::to(target).into_response();
+    if !state.config.auth_mode.eq_ignore_ascii_case("disabled") {
+        let cleared = crate::auth::clear_cookie(&state.config, crate::session::APP_COOKIE);
+        if let Ok(val) = HeaderValue::from_str(&cleared) {
+            resp.headers_mut().append(header::SET_COOKIE, val);
+        }
+    }
+    resp
 }
 
 async fn session_login_portal_handler(
@@ -1719,11 +1755,11 @@ async fn one_shot_download_handler(
     }
 
     let fmt = payload.format.trim().to_ascii_lowercase();
-    if !matches!(fmt.as_str(), "ics" | "xlsx" | "json") {
+    if !matches!(fmt.as_str(), "ics" | "xlsx" | "json" | "zip") {
         return json_err(
             StatusCode::BAD_REQUEST,
             "invalid_format",
-            "Format must be one of: ics, xlsx, json.",
+            "Format must be one of: ics, xlsx, json, zip.",
         );
     }
 
@@ -1846,6 +1882,39 @@ async fn one_shot_download_handler(
                 );
             }
         },
+        "zip" => {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                use std::io::Write;
+                let mut writer = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                let ics = generate_ics(&events, "Phenikaa Learning Calendar");
+                if writer.start_file("phenikaa-calendar.ics", opts).is_err()
+                    || writer.write_all(ics.as_bytes()).is_err()
+                {
+                    return json_err(StatusCode::INTERNAL_SERVER_ERROR, "zip_failed", "Failed to write ICS to zip");
+                }
+                if let Ok(json_bytes) = serde_json::to_vec_pretty(&events) {
+                    if writer.start_file("phenikaa-calendar.json", opts).is_err()
+                        || writer.write_all(&json_bytes).is_err()
+                    {
+                        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "zip_failed", "Failed to write JSON to zip");
+                    }
+                }
+                if let Ok(xlsx_bytes) = generate_xlsx_bytes(&events) {
+                    if writer.start_file("phenikaa-calendar.xlsx", opts).is_err()
+                        || writer.write_all(&xlsx_bytes).is_err()
+                    {
+                        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "zip_failed", "Failed to write XLSX to zip");
+                    }
+                }
+                if writer.finish().is_err() {
+                    return json_err(StatusCode::INTERNAL_SERVER_ERROR, "zip_failed", "Failed to finalize zip");
+                }
+            }
+            (cursor.into_inner(), "application/zip", "phenikaa-calendar.zip")
+        }
         _ => match serde_json::to_vec_pretty(&events) {
             Ok(buf) => (buf, "application/json; charset=utf-8", "phenikaa-calendar.json"),
             Err(e) => {
@@ -1944,8 +2013,9 @@ pub fn create_app(
         config: config.clone(),
         database,
         sync_engine,
-        google_service,
+        google_service: google_service.clone(),
         oneshot_limiter: oneshot_limiter.clone(),
+        token_limiter: crate::api_v1::TokenRateLimiter::new(60, 60),
         sessions: signed_sessions.clone(),
     };
 
@@ -1960,6 +2030,7 @@ pub fn create_app(
         config: config.clone(),
         database: app_state.database.clone(),
         broker,
+        google_service,
         oneshot_limiter,
         sessions: signed_sessions.clone(),
     };

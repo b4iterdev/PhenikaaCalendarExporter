@@ -1143,6 +1143,8 @@ async fn test_browser_cookie_auth_logout_export_download_and_token_revoke_alias(
                 .method("POST")
                 .uri("/api/v1/tokens")
                 .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"name":"cli","scopes":["sessions:read"]}"#))
                 .unwrap(),
@@ -1161,6 +1163,8 @@ async fn test_browser_cookie_auth_logout_export_download_and_token_revoke_alias(
                 .method("POST")
                 .uri(format!("/api/v1/tokens/{token_id}/revoke"))
                 .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1176,6 +1180,8 @@ async fn test_browser_cookie_auth_logout_export_download_and_token_revoke_alias(
                 .method("POST")
                 .uri("/auth/logout")
                 .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
