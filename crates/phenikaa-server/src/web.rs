@@ -2049,6 +2049,8 @@ pub fn create_app(
         } else {
             None
         },
+        google_service: app_state.google_service.clone(),
+        sync_engine: app_state.sync_engine.clone(),
         http: reqwest::Client::new(),
     };
 
