@@ -237,6 +237,31 @@ impl ServerConfig {
             && !self.google_client_secret.is_empty()
             && !self.google_redirect_uri.is_empty()
     }
+
+    pub fn public_dashboard_url(&self) -> Option<String> {
+        let base = self.base_url.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            return Some(format!("{base}/dashboard"));
+        }
+        for candidate in [&self.oidc_redirect_uri, &self.google_redirect_uri] {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+                if matches!(parsed.scheme(), "http" | "https") {
+                    if let Some(host) = parsed.host_str() {
+                        let origin = match parsed.port() {
+                            Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                            None => format!("{}://{host}", parsed.scheme()),
+                        };
+                        return Some(format!("{origin}/dashboard"));
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]

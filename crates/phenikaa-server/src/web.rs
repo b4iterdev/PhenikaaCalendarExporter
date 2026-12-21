@@ -1310,12 +1310,31 @@ async fn root_handler(headers: HeaderMap, Query(q): Query<PageQuery>) -> Respons
     html_response(render_quick_export_page(lang))
 }
 
+fn parse_form_bool(raw: Option<&str>, fallback: bool) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on") => {
+            true
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("off") =>
+        {
+            false
+        }
+        Some(_) => true,
+        None => fallback,
+    }
+}
+
 #[derive(Deserialize)]
 struct CreateDashboardSessionForm {
     label: String,
     range_start: Option<String>,
     range_end: Option<String>,
     sync_interval_hours: Option<f64>,
+    #[serde(default)]
+    notify_on_sync_error: Option<String>,
+    #[serde(default)]
+    notify_on_sync_error_submitted: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1325,6 +1344,10 @@ struct UpdateSessionSettingsForm {
     sync_interval_hours: Option<f64>,
     #[serde(default)]
     reset_rolling: Option<String>,
+    #[serde(default)]
+    notify_on_sync_error: Option<String>,
+    #[serde(default)]
+    notify_on_sync_error_submitted: Option<String>,
 }
 
 async fn dashboard_handler(
@@ -1399,15 +1422,21 @@ async fn create_dashboard_session_handler(
             return (StatusCode::BAD_REQUEST, "Start date must not be after end date").into_response();
         }
     }
+    let notify_on_sync_error = if form.notify_on_sync_error_submitted.is_some() {
+        parse_form_bool(form.notify_on_sync_error.as_deref(), false)
+    } else {
+        parse_form_bool(form.notify_on_sync_error.as_deref(), true)
+    };
     let _ = state
         .database
-        .create_session(
+        .create_session_with_options(
             &sid,
             owner_id,
             label,
             r_start.map(|d| d.format("%Y-%m-%d").to_string()).as_deref(),
             r_end.map(|d| d.format("%Y-%m-%d").to_string()).as_deref(),
             interval,
+            notify_on_sync_error,
         )
         .await;
     Redirect::to("/dashboard").into_response()
@@ -1451,6 +1480,14 @@ async fn update_dashboard_session_settings_handler(
         (s, e)
     };
     let interval = sanitize_web_interval(form.sync_interval_hours, state.config.sync_interval_hours);
+    let notify_on_sync_error = if form.notify_on_sync_error_submitted.is_some() {
+        parse_form_bool(form.notify_on_sync_error.as_deref(), false)
+    } else {
+        parse_form_bool(
+            form.notify_on_sync_error.as_deref(),
+            existing.notify_on_sync_error,
+        )
+    };
     let _ = state
         .database
         .update_session_settings(
@@ -1458,8 +1495,31 @@ async fn update_dashboard_session_settings_handler(
             r_start.map(|d| d.format("%Y-%m-%d").to_string()).as_deref(),
             r_end.map(|d| d.format("%Y-%m-%d").to_string()).as_deref(),
             interval,
+            notify_on_sync_error,
         )
         .await;
+    if existing.notify_on_sync_error && !notify_on_sync_error {
+        let session_export_dir = state.config.exports_dir().join(&id);
+        let json_target = session_export_dir.join("calendar.json");
+        if json_target.is_file() {
+            if let Ok(raw) = tokio::fs::read_to_string(&json_target).await {
+                if let Ok(existing_events) =
+                    serde_json::from_str::<Vec<phenikaa_core::CalendarEvent>>(&raw)
+                {
+                    let ics_content =
+                        phenikaa_core::generate_ics(&existing_events, "Phenikaa Learning Calendar");
+                    let ics_tmp = session_export_dir.join("calendar.ics.tmp");
+                    let ics_target = session_export_dir.join("calendar.ics");
+                    if tokio::fs::write(&ics_tmp, ics_content.as_bytes()).await.is_ok() {
+                        let _ = tokio::fs::rename(&ics_tmp, &ics_target).await;
+                    }
+                }
+            }
+        }
+        if let Some(ref gs) = state.google_service {
+            let _ = gs.clear_sync_error_alert(&id).await;
+        }
+    }
     Redirect::to("/dashboard").into_response()
 }
 

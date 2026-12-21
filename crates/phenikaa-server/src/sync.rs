@@ -1,10 +1,35 @@
 use crate::config::{rolling_window_range, ServerConfig};
 use crate::crypto::{token_fingerprint, TokenVault};
 use crate::db::{Database, Session};
-use crate::google::GoogleCalendarService;
-use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use crate::google::{GoogleCalendarService, SYNC_ERROR_ALERT_SUMMARY};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 
 pub const DAILY_SYNC_HOUR_ICT: u32 = 5;
+pub const ALERT_NIGHT_START_HOUR_ICT: u32 = 19;
+pub const ALERT_NIGHT_END_HOUR_ICT: u32 = 23;
+
+/// Computes the evening notification window (19:00–23:00 Asia/Ho_Chi_Minh) for a sync error
+/// occurring at `now_utc`: same day if before 19:00 ICT, otherwise next day.
+pub fn sync_error_alert_window(now_utc: DateTime<Utc>) -> (NaiveDateTime, NaiveDateTime) {
+    let ict = FixedOffset::east_opt(7 * 3600).expect("valid +07:00 offset");
+    let now_ict = now_utc.with_timezone(&ict);
+    let today = now_ict.date_naive();
+    let cutoff = today
+        .and_hms_opt(ALERT_NIGHT_START_HOUR_ICT, 0, 0)
+        .expect("valid 19:00:00");
+    let target_date = if now_ict.naive_local() < cutoff {
+        today
+    } else {
+        today + chrono::Duration::days(1)
+    };
+    let start = target_date
+        .and_hms_opt(ALERT_NIGHT_START_HOUR_ICT, 0, 0)
+        .expect("valid 19:00:00");
+    let end = target_date
+        .and_hms_opt(ALERT_NIGHT_END_HOUR_ICT, 0, 0)
+        .expect("valid 23:00:00");
+    (start, end)
+}
 
 /// Returns the most recent 05:00:00 ICT (UTC+7) schedule slot at or before `now_utc`.
 pub fn latest_daily_sync_slot(now_utc: DateTime<Utc>) -> DateTime<Utc> {
@@ -25,7 +50,10 @@ pub fn latest_daily_sync_slot(now_utc: DateTime<Utc>) -> DateTime<Utc> {
     slot.with_timezone(&Utc)
 }
 use phenikaa_core::models::normalize_events;
-use phenikaa_core::{fetch_calendar, generate_ics, generate_xlsx_bytes, CalendarEvent, EduOneSession};
+use phenikaa_core::{
+    fetch_calendar, generate_ics, generate_ics_with_alerts, generate_xlsx_bytes, CalendarEvent,
+    EduOneSession, IcsAlertEvent,
+};
 
 const MAX_EXISTING_CALENDAR_JSON_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_STORED_EVENTS: usize = 20_000;
@@ -405,8 +433,13 @@ impl SyncEngine {
             }
         };
 
-        let res = self.sync_session(&session).await;
+        let skip_onboarding_alert = job.reason == SyncReason::OAuthCallback
+            && session.status == crate::db::STATUS_PENDING_LOGIN
+            && session.token_encrypted.is_none();
 
+        let res = self.sync_session_inner(&session).await;
+
+        let mut requeued = false;
         {
             let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             state.in_flight = None;
@@ -445,6 +478,7 @@ impl SyncEngine {
                         && !state.pending.iter().any(|j| j.session_id == job.session_id)
                     {
                         state.pending.push_back(job);
+                        requeued = true;
                     }
                     tracing::warn!(
                         "EduOne rate-limited/blocked sync (status={:?}); pausing queue for {pause_secs}s (consecutive={})",
@@ -466,6 +500,11 @@ impl SyncEngine {
                     state.last_completed.insert(job.session_id, Instant::now());
                 }
             }
+        }
+
+        if !res.ok && !requeued && !skip_onboarding_alert {
+            self.handle_sync_error_notification(&session, &res.detail, Utc::now())
+                .await;
         }
 
         Some(res)
@@ -531,6 +570,19 @@ impl SyncEngine {
     }
 
     pub async fn sync_session(&self, session: &Session) -> SyncResult {
+        self.sync_session_at(session, Utc::now()).await
+    }
+
+    pub async fn sync_session_at(&self, session: &Session, now_utc: DateTime<Utc>) -> SyncResult {
+        let res = self.sync_session_inner(session).await;
+        if !res.ok {
+            self.handle_sync_error_notification(session, &res.detail, now_utc)
+                .await;
+        }
+        res
+    }
+
+    async fn sync_session_inner(&self, session: &Session) -> SyncResult {
         let started_at = Utc::now().to_rfc3339();
         let run_id = match self
             .database
@@ -739,6 +791,164 @@ impl SyncEngine {
         }
 
         Ok((events, refreshed, detail))
+    }
+
+    fn build_sync_error_alert_details(
+        &self,
+        session: &Session,
+        error_detail: &str,
+        now_utc: DateTime<Utc>,
+    ) -> (String, String, String) {
+        let ict = FixedOffset::east_opt(7 * 3600).expect("valid +07:00 offset");
+        let ts_ict = now_utc.with_timezone(&ict).format("%Y-%m-%d %H:%M").to_string();
+        let label = if session.label.trim().is_empty() {
+            "Phenikaa Session"
+        } else {
+            session.label.trim()
+        };
+        let dashboard_url = self.config.public_dashboard_url();
+        let location = dashboard_url
+            .clone()
+            .unwrap_or_else(|| "Phenikaa Calendar Exporter".to_string());
+        let (en_link, vi_link) = match dashboard_url {
+            Some(ref url) => (format!("\nDashboard: {url}"), format!("\nBảng điều khiển: {url}")),
+            None => (String::new(), String::new()),
+        };
+        let description = format!(
+            "Automatic calendar sync for session \"{label}\" failed at {ts_ict} (ICT).\nReason: {error_detail}\n\nPlease log into Phenikaa Calendar Exporter to reconnect your EduOne session and resolve the issue.{en_link}\n\n---\nĐồng bộ lịch tự động cho phiên \"{label}\" gặp lỗi lúc {ts_ict} (ICT).\nChi tiết: {error_detail}\n\nVui lòng đăng nhập vào Phenikaa Calendar Exporter để kết nối lại và khắc phục sự cố.{vi_link}"
+        );
+        (SYNC_ERROR_ALERT_SUMMARY.to_string(), location, description)
+    }
+
+    async fn handle_sync_error_notification(
+        &self,
+        session: &Session,
+        error_detail: &str,
+        now_utc: DateTime<Utc>,
+    ) {
+        let current = match self.database.get_session_by_id(&session.id).await {
+            Ok(Some(s)) => s,
+            _ => session.clone(),
+        };
+        if !current.notify_on_sync_error {
+            self.clear_sync_error_notification(&current.id).await;
+            return;
+        }
+
+        let (alert_start, alert_end) = sync_error_alert_window(now_utc);
+        let (summary, location, description) =
+            self.build_sync_error_alert_details(&current, error_detail, now_utc);
+
+        let session_export_dir = self.config.exports_dir().join(&current.id);
+        let json_target = session_export_dir.join("calendar.json");
+        if json_target.is_file() {
+            if let Ok(raw) = tokio::fs::read_to_string(&json_target).await {
+                if let Ok(existing_events) = serde_json::from_str::<Vec<CalendarEvent>>(&raw) {
+                    let alert = IcsAlertEvent {
+                        uid: format!("sync-error-alert-{}", current.id),
+                        start: alert_start,
+                        end: alert_end,
+                        summary: summary.clone(),
+                        location: location.clone(),
+                        description: description.clone(),
+                    };
+                    let ics_content = generate_ics_with_alerts(
+                        &existing_events,
+                        "Phenikaa Learning Calendar",
+                        &[alert],
+                    );
+                    let ics_tmp = session_export_dir.join("calendar.ics.tmp");
+                    let ics_target = session_export_dir.join("calendar.ics");
+                    if tokio::fs::write(&ics_tmp, ics_content.as_bytes()).await.is_ok() {
+                        let _ = tokio::fs::rename(&ics_tmp, &ics_target).await;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref gsync) = self.google_service {
+            if let Err(e) = gsync
+                .upsert_sync_error_alert(
+                    &current.id,
+                    alert_start,
+                    alert_end,
+                    &summary,
+                    &location,
+                    &description,
+                )
+                .await
+            {
+                tracing::warn!(
+                    "failed to upsert Google Calendar sync error alert for session {}: {e}",
+                    current.id
+                );
+            }
+        }
+    }
+
+    pub async fn clear_sync_error_notification(&self, session_id: &str) {
+        let session_export_dir = self.config.exports_dir().join(session_id);
+        let json_target = session_export_dir.join("calendar.json");
+        if json_target.is_file() {
+            if let Ok(raw) = tokio::fs::read_to_string(&json_target).await {
+                if let Ok(existing_events) = serde_json::from_str::<Vec<CalendarEvent>>(&raw) {
+                    let ics_content = generate_ics(&existing_events, "Phenikaa Learning Calendar");
+                    let ics_tmp = session_export_dir.join("calendar.ics.tmp");
+                    let ics_target = session_export_dir.join("calendar.ics");
+                    if tokio::fs::write(&ics_tmp, ics_content.as_bytes()).await.is_ok() {
+                        let _ = tokio::fs::rename(&ics_tmp, &ics_target).await;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref gsync) = self.google_service {
+            if let Err(e) = gsync.clear_sync_error_alert(session_id).await {
+                tracing::warn!(
+                    "failed to clear Google Calendar sync error alert for session {session_id}: {e}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sync_error_alert_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn ict(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
+        FixedOffset::east_opt(7 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(y, m, d, h, min, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn at(y: i32, m: u32, d: u32, h: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn morning_failure_alerts_same_night() {
+        let (s, e) = sync_error_alert_window(ict(2026, 12, 21, 5, 0));
+        assert_eq!(s, at(2026, 12, 21, 19));
+        assert_eq!(e, at(2026, 12, 21, 23));
+    }
+
+    #[test]
+    fn evening_failure_alerts_next_night() {
+        let (s, e) = sync_error_alert_window(ict(2026, 12, 21, 19, 0));
+        assert_eq!(s, at(2026, 12, 22, 19));
+        assert_eq!(e, at(2026, 12, 22, 23));
+    }
+
+    #[test]
+    fn utc_date_boundary_uses_ict_date() {
+        // 2026-12-31 23:30 UTC == 2027-01-01 06:30 ICT
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 23, 30, 0).unwrap();
+        let (s, _) = sync_error_alert_window(now);
+        assert_eq!(s, at(2027, 1, 1, 19));
     }
 }
 

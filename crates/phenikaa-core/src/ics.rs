@@ -1,9 +1,19 @@
 use crate::crypto::TIMEZONE;
 use crate::models::{normalize_events, CalendarEvent};
-use chrono::Utc;
+use chrono::{NaiveDateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcsAlertEvent {
+    pub uid: String,
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub summary: String,
+    pub location: String,
+    pub description: String,
+}
 
 pub fn ics_escape(val: &str) -> String {
     val.replace('\\', "\\\\")
@@ -38,6 +48,14 @@ pub fn ics_fold(line: &str) -> String {
 }
 
 pub fn generate_ics(events: &[CalendarEvent], calendar_name: &str) -> String {
+    generate_ics_with_alerts(events, calendar_name, &[])
+}
+
+pub fn generate_ics_with_alerts(
+    events: &[CalendarEvent],
+    calendar_name: &str,
+    alerts: &[IcsAlertEvent],
+) -> String {
     let normalized = normalize_events(events.to_vec());
     let mut lines = vec![
         "BEGIN:VCALENDAR".to_string(),
@@ -135,6 +153,37 @@ pub fn generate_ics(events: &[CalendarEvent], calendar_name: &str) -> String {
         lines.push("END:VEVENT".to_string());
     }
 
+    for alert in alerts {
+        let safe_uid: String = alert
+            .uid
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .collect();
+        lines.push("BEGIN:VEVENT".to_string());
+        lines.push(format!("UID:{safe_uid}@phenikaa-calendar"));
+        lines.push(format!("DTSTAMP:{stamp}"));
+        lines.push(format!(
+            "DTSTART;TZID={TIMEZONE}:{}",
+            alert.start.format("%Y%m%dT%H%M%S")
+        ));
+        lines.push(format!(
+            "DTEND;TZID={TIMEZONE}:{}",
+            alert.end.format("%Y%m%dT%H%M%S")
+        ));
+        lines.push(format!("SUMMARY:{}", ics_escape(&alert.summary)));
+        lines.push(format!("LOCATION:{}", ics_escape(&alert.location)));
+        lines.push(format!("DESCRIPTION:{}", ics_escape(&alert.description)));
+        lines.push("CATEGORIES:ALERT".to_string());
+        lines.push("STATUS:CONFIRMED".to_string());
+        lines.push("TRANSP:TRANSPARENT".to_string());
+        lines.push("BEGIN:VALARM".to_string());
+        lines.push("ACTION:DISPLAY".to_string());
+        lines.push(format!("DESCRIPTION:{}", ics_escape(&alert.summary)));
+        lines.push("TRIGGER:-PT30M".to_string());
+        lines.push("END:VALARM".to_string());
+        lines.push("END:VEVENT".to_string());
+    }
+
     lines.push("END:VCALENDAR".to_string());
 
     let folded: Vec<String> = lines.iter().map(|l| ics_fold(l)).collect();
@@ -200,5 +249,30 @@ mod tests {
         for line in ics.split("\r\n") {
             assert!(line.as_bytes().len() <= 75, "line too long: {}", line);
         }
+    }
+
+    #[test]
+    fn test_ics_with_sync_error_alert() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 12, 21)
+            .unwrap()
+            .and_hms_opt(19, 0, 0)
+            .unwrap();
+        let end = start + chrono::Duration::hours(4);
+        let alert = IcsAlertEvent {
+            uid: "sync-error-alert-s1".into(),
+            start,
+            end,
+            summary: "Sync Error".into(),
+            location: "https://example.com/dashboard".into(),
+            description: "Reason: token expired; please log in".into(),
+        };
+        let ics = generate_ics_with_alerts(&[], "Test", &[alert]);
+        assert_eq!(ics.matches("BEGIN:VEVENT").count(), 1);
+        assert!(ics.contains("UID:sync-error-alert-s1@phenikaa-calendar"));
+        assert!(ics.contains("DTSTART;TZID=Asia/Ho_Chi_Minh:20261221T190000"));
+        assert!(ics.contains("DTEND;TZID=Asia/Ho_Chi_Minh:20261221T230000"));
+        assert!(ics.contains("BEGIN:VALARM"));
+        assert!(ics.contains("token expired\\; please log in"));
+        assert!(!generate_ics(&[], "Test").contains("BEGIN:VEVENT"));
     }
 }

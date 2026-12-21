@@ -146,6 +146,11 @@
             "type": "number",
             "minimum": 0.25,
             "maximum": 720
+          },
+          "notifyOnSyncError": {
+            "type": "boolean",
+            "default": true,
+            "description": "When a scheduled sync fails, add a 19:00–23:00 (Asia/Ho_Chi_Minh) alert event on the same night (or next night if the failure happens after 19:00) to the ICS feed and linked Google Calendar. The alert is removed automatically after the next successful sync."
           }
         }
       }
