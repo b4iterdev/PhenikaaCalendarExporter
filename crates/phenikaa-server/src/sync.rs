@@ -1,4 +1,4 @@
-use crate::config::{academic_year_range, ServerConfig};
+use crate::config::{rolling_window_range, ServerConfig};
 use crate::crypto::{token_fingerprint, TokenVault};
 use crate::db::{Database, Session};
 use crate::google::GoogleCalendarService;
@@ -24,7 +24,65 @@ pub fn latest_daily_sync_slot(now_utc: DateTime<Utc>) -> DateTime<Utc> {
     };
     slot.with_timezone(&Utc)
 }
+use phenikaa_core::models::normalize_events;
 use phenikaa_core::{fetch_calendar, generate_ics, generate_xlsx_bytes, CalendarEvent, EduOneSession};
+
+const MAX_EXISTING_CALENDAR_JSON_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_STORED_EVENTS: usize = 20_000;
+
+fn is_safe_export_session_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..")
+}
+
+async fn merge_with_historical_events(
+    json_target: &std::path::Path,
+    window_start: NaiveDate,
+    fetched_events: Vec<CalendarEvent>,
+) -> Vec<CalendarEvent> {
+    let mut combined = Vec::new();
+
+    match tokio::fs::metadata(json_target).await {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_EXISTING_CALENDAR_JSON_BYTES => {
+            match tokio::fs::read(json_target).await {
+                Ok(bytes) => match serde_json::from_slice::<Vec<CalendarEvent>>(&bytes) {
+                    Ok(existing) => {
+                        for ev in existing {
+                            let is_past = ev
+                                .start_datetime()
+                                .is_some_and(|dt| dt.date() < window_start);
+                            if is_past {
+                                combined.push(ev);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "ignoring unreadable historical calendar.json during merge: {e}"
+                        );
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!("could not read historical calendar.json during merge: {e}");
+                }
+            }
+        }
+        Ok(meta) if meta.len() > MAX_EXISTING_CALENDAR_JSON_BYTES => {
+            tracing::warn!(
+                "skipping historical calendar.json merge: file exceeds {} bytes",
+                MAX_EXISTING_CALENDAR_JSON_BYTES
+            );
+        }
+        _ => {}
+    }
+
+    combined.extend(fetched_events);
+    let mut merged = normalize_events(combined);
+    if merged.len() > MAX_STORED_EVENTS {
+        let excess = merged.len() - MAX_STORED_EVENTS;
+        merged.drain(0..excess);
+    }
+    merged
+}
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -594,7 +652,14 @@ impl SyncEngine {
         let decrypted = self.vault.decrypt(encrypted)?;
         let mut eduone = decode_eduone_credentials(&decrypted, session.phenikaa_user_id.as_deref());
 
-        let (default_start, default_end) = academic_year_range(None);
+        if !is_safe_export_session_id(&session.id) {
+            return Err(SyncError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid session id",
+            )));
+        }
+
+        let (default_start, default_end) = rolling_window_range(None);
         let start = match &session.range_start {
             Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap_or(default_start),
             None => default_start,
@@ -603,8 +668,11 @@ impl SyncEngine {
             Some(e) => NaiveDate::parse_from_str(e, "%Y-%m-%d").unwrap_or(default_end),
             None => default_end,
         };
+        if start > end {
+            return Err(SyncError::Client(phenikaa_core::ClientError::InvalidDateRange));
+        }
 
-        let (events, refreshed) =
+        let (fetched_events, refreshed) =
             fetch_calendar(&mut eduone, start, end, self.eduone_base_url.as_deref(), None).await?;
 
         if refreshed {
@@ -621,12 +689,15 @@ impl SyncEngine {
                 .await?;
         }
 
-        // Write outputs atomically
+        // Write outputs atomically, preserving historical events before `start`
         let session_export_dir = self.config.exports_dir().join(&session.id);
         tokio::fs::create_dir_all(&session_export_dir).await?;
 
         let json_tmp = session_export_dir.join("calendar.json.tmp");
         let json_target = session_export_dir.join("calendar.json");
+        let events =
+            merge_with_historical_events(&json_target, start, fetched_events.clone()).await;
+
         let json_bytes = serde_json::to_string_pretty(&events)?;
         tokio::fs::write(&json_tmp, json_bytes.as_bytes()).await?;
         tokio::fs::rename(&json_tmp, &json_target).await?;
@@ -652,7 +723,10 @@ impl SyncEngine {
         let mut detail = format!("saved {} events", events.len());
 
         if let Some(ref gsync) = self.google_service {
-            match gsync.sync_events(&session.id, &events).await {
+            match gsync
+                .sync_events(&session.id, &fetched_events, Some((start, end)))
+                .await
+            {
                 Ok(gres) if gres.attempted => {
                     detail.push_str("; ");
                     detail.push_str(&gres.detail);
@@ -665,5 +739,67 @@ impl SyncEngine {
         }
 
         Ok((events, refreshed, detail))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_event(id: &str, ngay_hoc: &str, name: &str) -> CalendarEvent {
+        serde_json::from_value(serde_json::json!({
+            "ID": id,
+            "TENHOCPHAN": name,
+            "TENLOPHOCPHAN": name,
+            "NGAYHOC": ngay_hoc,
+            "GIOBATDAU": 8.0,
+            "PHUTBATDAU": 0.0,
+            "GIOKETTHUC": 10.0,
+            "PHUTKETTHUC": 0.0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_is_safe_export_session_id_blocks_traversal() {
+        assert!(is_safe_export_session_id("abc-123"));
+        assert!(!is_safe_export_session_id(""));
+        assert!(!is_safe_export_session_id("../etc"));
+        assert!(!is_safe_export_session_id("a/b"));
+        assert!(!is_safe_export_session_id("a\\b"));
+    }
+
+    #[tokio::test]
+    async fn test_merge_with_historical_events_preserves_past_and_replaces_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let json_path = temp.path().join("calendar.json");
+
+        let existing = vec![
+            sample_event("past-1", "10/08/2026", "Past Class"),
+            sample_event("cancelled-1", "25/08/2026", "Cancelled In-Window Class"),
+        ];
+        tokio::fs::write(&json_path, serde_json::to_vec(&existing).unwrap())
+            .await
+            .unwrap();
+
+        let fetched = vec![sample_event("active-1", "01/09/2026", "Active Class")];
+        let win_start = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
+
+        let merged = merge_with_historical_events(&json_path, win_start, fetched).await;
+        let ids: Vec<&str> = merged.iter().filter_map(|e| e.id.as_deref()).collect();
+        assert_eq!(ids, vec!["past-1", "active-1"]);
+
+        // Corrupt JSON falls back cleanly to fetched events
+        tokio::fs::write(&json_path, b"{not valid json")
+            .await
+            .unwrap();
+        let fallback = merge_with_historical_events(
+            &json_path,
+            win_start,
+            vec![sample_event("active-2", "02/09/2026", "Fallback Class")],
+        )
+        .await;
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id.as_deref(), Some("active-2"));
     }
 }

@@ -534,6 +534,115 @@ async fn test_auth_google_callback_handles_calendar_oauth_state() {
 }
 
 #[tokio::test]
+async fn test_same_origin_allows_null_origin_with_sec_fetch_same_origin_and_proxy_hosts() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "disabled".to_string();
+    config.base_url = "https://calendar.example.edu".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let user = database
+        .get_or_create_user("local-workspace", "Phenikaa Student")
+        .await
+        .unwrap();
+    let session = database
+        .create_session("s-csrf", user.id, "CSRF Test", None, None, 24.0)
+        .await
+        .unwrap();
+
+    let sync_engine = Arc::new(SyncEngine::new(config.clone(), database.clone(), vault, None));
+    let app = create_app(config, database.clone(), sync_engine, None);
+
+    // 1. Response Referrer-Policy must be `same-origin` (not `no-referrer`, which causes browsers to send `Origin: null` on POST)
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        res.headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+
+    // 2. Same-origin POST with `Origin: null` + `Sec-Fetch-Site: same-origin` (e.g., privacy mode / cached no-referrer) succeeds
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/dashboard/sessions/{}/settings", session.id))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("host", "calendar.example.edu")
+        .header("origin", "null")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::from("range_start=2026-08-01&range_end=2027-07-31"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+
+    // 3. Reverse proxy case: internal Host differs from configured base_url, Origin matches base_url
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/dashboard/sessions/{}/settings", session.id))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("host", "127.0.0.1:8416")
+        .header("origin", "https://calendar.example.edu")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::from("range_start=2026-09-01&range_end=2027-06-30"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+
+    // 4. `Origin: null` WITHOUT `Sec-Fetch-Site: same-origin` must still be rejected
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/dashboard/sessions/{}/settings", session.id))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("host", "calendar.example.edu")
+        .header("origin", "null")
+        .body(Body::from("range_start=2026-08-01&range_end=2027-07-31"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 5. Cross-origin POST must still be rejected
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/dashboard/sessions/{}/settings", session.id))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("host", "calendar.example.edu")
+        .header("origin", "https://evil.example")
+        .body(Body::from("range_start=2026-08-01&range_end=2027-07-31"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 6. Resetting back to auto-rolling clears range_start and range_end to None
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/dashboard/sessions/{}/settings", session.id))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("host", "calendar.example.edu")
+        .header("origin", "https://calendar.example.edu")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::from(
+            "range_start=2026-09-01&range_end=2027-06-30&reset_rolling=1",
+        ))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let updated = database
+        .get_session_by_id(&session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.range_start, None);
+    assert_eq!(updated.range_end, None);
+}
+
+#[tokio::test]
 async fn test_sync_updates_last_sync_at_and_single_sync_run_row() {
     let temp = tempdir().unwrap();
     let mut config = ServerConfig::default();

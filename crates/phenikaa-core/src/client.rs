@@ -27,6 +27,9 @@ static OUTBOUND_MIN_INTERVAL_MS: AtomicU64 = AtomicU64::new(2000);
 static OUTBOUND_JITTER_MS: AtomicU64 = AtomicU64::new(500);
 static JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_EVENT_TYPES: [&str; 3] = ["study", "exam", "experience"];
+/// EduOne rejects calendar requests wider than 366 days (`STUDENT_CALENDAR.DATE_RANGE_TOO_WIDE`).
+/// An inclusive span of `from_date + 365 days` covers at most 366 calendar days.
+const MAX_CALENDAR_CHUNK_SPAN_DAYS: u64 = 365;
 
 static PERIOD_NUM_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)").unwrap());
 
@@ -1059,23 +1062,30 @@ pub async fn refresh_eduone_session(
     Ok(rotated)
 }
 
-pub async fn fetch_calendar(
+fn calendar_date_chunks(start: NaiveDate, end: NaiveDate) -> Vec<(NaiveDate, NaiveDate)> {
+    let mut chunks = Vec::new();
+    let mut cursor = start;
+    while cursor <= end {
+        let chunk_end = cursor
+            .checked_add_days(chrono::Days::new(MAX_CALENDAR_CHUNK_SPAN_DAYS))
+            .map_or(end, |d| d.min(end));
+        chunks.push((cursor, chunk_end));
+        match chunk_end.succ_opt() {
+            Some(next) if next <= end => cursor = next,
+            _ => break,
+        }
+    }
+    chunks
+}
+
+async fn fetch_calendar_chunk(
     session: &mut EduOneSession,
     start: NaiveDate,
     end: NaiveDate,
+    target_url: &str,
     base_url: Option<&str>,
     timeout: Option<Duration>,
-) -> Result<(Vec<CalendarEvent>, bool), ClientError> {
-    if start > end {
-        return Err(ClientError::InvalidDateRange);
-    }
-    if session.access_token.trim().is_empty() {
-        return Err(ClientError::MissingCredentials);
-    }
-
-    let base = base_url.unwrap_or(API_BASE_URL).trim_end_matches('/');
-    let target_url = format!("{base}{CALENDAR_EVENTS_PATH}");
-
+) -> Result<(Vec<RawEduOneEvent>, bool), ClientError> {
     let mut query: Vec<(&str, String)> = vec![
         ("from_date", start.format("%Y-%m-%d").to_string()),
         ("to_date", end.format("%Y-%m-%d").to_string()),
@@ -1103,7 +1113,7 @@ pub async fn fetch_calendar(
             .default_headers(headers)
             .build()?;
 
-        let response = client.get(&target_url).query(&query).send().await?;
+        let response = client.get(target_url).query(&query).send().await?;
         let status = response.status();
 
         if status.as_u16() == 401 {
@@ -1164,7 +1174,38 @@ pub async fn fetch_calendar(
         ));
     };
 
-    Ok((convert_eduone_events(raw_events), rotated))
+    Ok((raw_events, rotated))
+}
+
+pub async fn fetch_calendar(
+    session: &mut EduOneSession,
+    start: NaiveDate,
+    end: NaiveDate,
+    base_url: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<(Vec<CalendarEvent>, bool), ClientError> {
+    if start > end {
+        return Err(ClientError::InvalidDateRange);
+    }
+    if session.access_token.trim().is_empty() {
+        return Err(ClientError::MissingCredentials);
+    }
+
+    let base = base_url.unwrap_or(API_BASE_URL).trim_end_matches('/');
+    let target_url = format!("{base}{CALENDAR_EVENTS_PATH}");
+
+    let mut all_raw_events = Vec::new();
+    let mut rotated_any = false;
+
+    for (chunk_start, chunk_end) in calendar_date_chunks(start, end) {
+        let (chunk_events, rotated) =
+            fetch_calendar_chunk(session, chunk_start, chunk_end, &target_url, base_url, timeout)
+                .await?;
+        rotated_any |= rotated;
+        all_raw_events.extend(chunk_events);
+    }
+
+    Ok((convert_eduone_events(all_raw_events), rotated_any))
 }
 
 pub async fn export_calendar_files(
@@ -1227,5 +1268,49 @@ mod tests {
         assert_eq!(compute_jitter_ms(0), 0);
         let _ = compute_jitter_ms(u64::MAX);
         assert!(compute_jitter_ms(500) <= 500);
+    }
+
+    #[test]
+    fn test_calendar_date_chunks_respects_366_day_limit() {
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        // Single day
+        assert_eq!(
+            calendar_date_chunks(d(2026, 8, 1), d(2026, 8, 1)),
+            vec![(d(2026, 8, 1), d(2026, 8, 1))]
+        );
+
+        // Normal academic year (365 inclusive days) stays a single request
+        assert_eq!(
+            calendar_date_chunks(d(2026, 8, 1), d(2027, 7, 31)),
+            vec![(d(2026, 8, 1), d(2027, 7, 31))]
+        );
+
+        // Leap academic year (366 inclusive days) stays a single request
+        assert_eq!(
+            calendar_date_chunks(d(2027, 8, 1), d(2028, 7, 31)),
+            vec![(d(2027, 8, 1), d(2028, 7, 31))]
+        );
+
+        // 367 inclusive days splits cleanly into 366 + 1
+        assert_eq!(
+            calendar_date_chunks(d(2026, 1, 1), d(2027, 1, 2)),
+            vec![
+                (d(2026, 1, 1), d(2027, 1, 1)),
+                (d(2027, 1, 2), d(2027, 1, 2)),
+            ]
+        );
+
+        // Multi-year range splits into contiguous non-overlapping <= 366-day chunks
+        let multi = calendar_date_chunks(d(2025, 1, 1), d(2027, 12, 31));
+        assert_eq!(multi.len(), 3);
+        assert_eq!(multi.first().unwrap().0, d(2025, 1, 1));
+        assert_eq!(multi.last().unwrap().1, d(2027, 12, 31));
+        for pair in &multi {
+            assert!((pair.1 - pair.0).num_days() <= 365);
+        }
+        for w in multi.windows(2) {
+            assert_eq!(w[0].1.succ_opt(), Some(w[1].0));
+        }
     }
 }
