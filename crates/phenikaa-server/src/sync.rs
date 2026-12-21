@@ -517,7 +517,13 @@ impl SyncEngine {
                     .await;
                 let _ = self
                     .database
-                    .update_session_sync_result(&session.id, &finished_at, "ok", None, None)
+                    .update_session_sync_result(
+                        &session.id,
+                        &finished_at,
+                        "ok",
+                        None,
+                        Some(crate::db::STATUS_ACTIVE),
+                    )
                     .await;
                 SyncResult {
                     ok: true,

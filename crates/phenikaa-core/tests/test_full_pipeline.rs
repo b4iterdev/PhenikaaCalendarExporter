@@ -355,3 +355,91 @@ async fn test_fetch_student_profile_fails_fast_on_429() {
     assert_eq!(profile_429.hits(), 1);
     assert_eq!(users_me.hits(), 0);
 }
+
+#[tokio::test]
+async fn test_fetch_calendar_refreshes_via_check_auth_on_401_and_retries() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = MockServer::start();
+
+    let expired_cal = server.mock(|when, then| {
+        when.method(GET)
+            .path(CALENDAR_EVENTS_PATH)
+            .header("x-access-token", "expired-access")
+            .header("x-refresh-token", "valid-refresh");
+        then.status(401).body(r#"{"success":false,"message":"Unauthorized"}"#);
+    });
+
+    let check_auth = server.mock(|when, then| {
+        when.method(GET)
+            .path(phenikaa_core::CHECK_AUTH_API_PATH)
+            .header("x-access-token", "expired-access")
+            .header("x-refresh-token", "valid-refresh");
+        then.status(200)
+            .header("X-Access-Token", "fresh-access")
+            .header("X-Refresh-Token", "fresh-refresh")
+            .body(r#"{"success":true,"data":{"authenticated":true}}"#);
+    });
+
+    let fresh_cal = server.mock(|when, then| {
+        when.method(GET)
+            .path(CALENDAR_EVENTS_PATH)
+            .header("x-access-token", "fresh-access")
+            .header("x-refresh-token", "fresh-refresh");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .body(SAMPLE_RAW_EDUONE);
+    });
+
+    let mut session = EduOneSession {
+        access_token: "expired-access".into(),
+        refresh_token: Some("valid-refresh".into()),
+        profile_id: None,
+        student_profile_info_ids: vec![],
+        extra: Default::default(),
+    };
+
+    let start = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+    let end = NaiveDate::from_ymd_opt(2027, 1, 31).unwrap();
+
+    let (events, rotated) = fetch_calendar(&mut session, start, end, Some(&server.base_url()), None)
+        .await
+        .unwrap();
+
+    expired_cal.assert_hits(1);
+    check_auth.assert_hits(1);
+    fresh_cal.assert_hits(1);
+    assert!(rotated);
+    assert_eq!(session.access_token, "fresh-access");
+    assert_eq!(session.refresh_token.as_deref(), Some("fresh-refresh"));
+    assert_eq!(events.len(), 2);
+}
+
+#[tokio::test]
+async fn test_fetch_calendar_401_without_refresh_token_skips_check_auth() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = MockServer::start();
+
+    let expired_cal = server.mock(|when, then| {
+        when.method(GET)
+            .path(CALENDAR_EVENTS_PATH)
+            .header("x-access-token", "expired-only");
+        then.status(401).body("Unauthorized");
+    });
+
+    let check_auth = server.mock(|when, then| {
+        when.method(GET).path(phenikaa_core::CHECK_AUTH_API_PATH);
+        then.status(200).body(r#"{"success":true}"#);
+    });
+
+    let mut session = EduOneSession::new("expired-only");
+    let start = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+    let end = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
+
+    let err = fetch_calendar(&mut session, start, end, Some(&server.base_url()), None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, phenikaa_core::ClientError::SessionExpired));
+    expired_cal.assert_hits(1);
+    check_auth.assert_hits(0);
+}

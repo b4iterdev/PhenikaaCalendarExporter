@@ -530,8 +530,9 @@ pub fn render_dashboard_page(
     const origin = window.location.origin;
     const code = `(() => {{` +
       `if (!location.hostname.includes('eduone.edu.vn')) {{ alert('Open student.eduone.edu.vn and sign in first, then click this bookmark.'); return; }}` +
-      `const a = sessionStorage.getItem('active_access_token') || '';` +
-      `const r = sessionStorage.getItem('active_refresh_token') || '';` +
+      `const c = (k) => {{ const m = document.cookie.match(new RegExp('(?:^|; )' + k + '=([^;]*)')); return m ? decodeURIComponent(m[1]) : ''; }};` +
+      `const a = sessionStorage.getItem('active_access_token') || c('active_student_access_token') || c('access_token') || '';` +
+      `const r = sessionStorage.getItem('active_refresh_token') || c('active_student_refresh_token') || c('refresh_token') || '';` +
       `if (!a) {{ alert('Sign in to EduOne first, then click this bookmark again.'); return; }}` +
       `const payload = btoa(unescape(encodeURIComponent(JSON.stringify({{ sid: ${{JSON.stringify(sid)}}, accessToken: a, refreshToken: r || undefined }}))));` +
       `location.href = ${{JSON.stringify(origin)}} + '/dashboard#eduone-connect=' + encodeURIComponent(payload);` +

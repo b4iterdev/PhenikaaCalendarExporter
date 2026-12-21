@@ -462,9 +462,26 @@ async fn run_cdp_login_session(
     let deadline = Instant::now() + Duration::from_secs(LOGIN_TIMEOUT_SECS);
     let mut poll_tick = tokio::time::interval(Duration::from_millis(900));
     let mut eval_req_id: Option<u64> = None;
+    let mut captured_access: Option<String> = None;
     let mut captured_refresh: Option<String> = None;
+    let mut access_captured_at: Option<Instant> = None;
+    const REFRESH_TOKEN_GRACE: Duration = Duration::from_secs(5);
 
     loop {
+        if let Some(ref acc) = captured_access {
+            if captured_refresh.is_some()
+                || access_captured_at.is_some_and(|t| t.elapsed() >= REFRESH_TOKEN_GRACE)
+            {
+                let _ = child.kill().await;
+                return Ok(EduOneSession {
+                    access_token: acc.clone(),
+                    refresh_token: captured_refresh,
+                    profile_id: None,
+                    student_profile_info_ids: Vec::new(),
+                    extra: Default::default(),
+                });
+            }
+        }
         if Instant::now() >= deadline {
             let _ = child.kill().await;
             return Err("Sign-in timed out after 5 minutes. Try again.".to_string());
@@ -479,8 +496,20 @@ async fn run_cdp_login_session(
             }
             _ = poll_tick.tick() => {
                 let expr = r#"(() => {
-                    const acc = sessionStorage.getItem('active_access_token') || localStorage.getItem('active_access_token') || '';
-                    const ref = sessionStorage.getItem('active_refresh_token') || localStorage.getItem('active_refresh_token') || '';
+                    const getCookie = (name) => {
+                        const m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]*)'));
+                        return m ? decodeURIComponent(m[1]) : '';
+                    };
+                    const acc = sessionStorage.getItem('active_access_token')
+                        || getCookie('active_student_access_token')
+                        || getCookie('access_token')
+                        || localStorage.getItem('active_access_token')
+                        || '';
+                    const ref = sessionStorage.getItem('active_refresh_token')
+                        || getCookie('active_student_refresh_token')
+                        || getCookie('refresh_token')
+                        || localStorage.getItem('active_refresh_token')
+                        || '';
                     return JSON.stringify({ access_token: acc, refresh_token: ref });
                 })()"#;
                 if let Ok(id) = send_cdp(
@@ -551,62 +580,64 @@ async fn run_cdp_login_session(
                             }
                         }
 
-                        // Passive capture from EduOne API request headers
-                        if v["method"].as_str() == Some("Network.requestWillBeSent") {
-                            let url = v["params"]["request"]["url"].as_str().unwrap_or("");
-                            let is_eduone_api = reqwest::Url::parse(url).ok().is_some_and(|u| {
-                                u.scheme() == "https"
-                                    && u.host_str() == Some("eduone.edu.vn")
-                                    && u.path().starts_with("/api/")
-                            });
-                            if is_eduone_api {
-                                if let Some(hdrs) = v["params"]["request"]["headers"].as_object() {
-                                    let mut acc = None;
-                                    for (k, val) in hdrs {
-                                        if k.eq_ignore_ascii_case("x-access-token") {
-                                            if let Some(s) = val.as_str().filter(|s| !s.trim().is_empty()) {
-                                                acc = Some(s.trim().to_string());
-                                            }
-                                        }
-                                        if k.eq_ignore_ascii_case("x-refresh-token") {
-                                            if let Some(s) = val.as_str().filter(|s| !s.trim().is_empty()) {
-                                                captured_refresh = Some(s.trim().to_string());
-                                            }
-                                        }
+                        // Passive capture from EduOne API request or response headers
+                        let net_headers = match v["method"].as_str() {
+                            Some("Network.requestWillBeSent") => {
+                                let url = v["params"]["request"]["url"].as_str().unwrap_or("");
+                                let is_eduone_api = reqwest::Url::parse(url).ok().is_some_and(|u| {
+                                    u.scheme() == "https"
+                                        && u.host_str() == Some("eduone.edu.vn")
+                                        && u.path().starts_with("/api/")
+                                });
+                                if is_eduone_api {
+                                    v["params"]["request"]["headers"].as_object()
+                                } else {
+                                    None
+                                }
+                            }
+                            Some("Network.responseReceived") => {
+                                let url = v["params"]["response"]["url"].as_str().unwrap_or("");
+                                let is_eduone_api = reqwest::Url::parse(url).ok().is_some_and(|u| {
+                                    u.scheme() == "https"
+                                        && u.host_str() == Some("eduone.edu.vn")
+                                        && u.path().starts_with("/api/")
+                                });
+                                if is_eduone_api {
+                                    v["params"]["response"]["headers"].as_object()
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(hdrs) = net_headers {
+                            for (k, val) in hdrs {
+                                if k.eq_ignore_ascii_case("x-access-token") {
+                                    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                        captured_access = Some(s.to_string());
+                                        access_captured_at.get_or_insert_with(Instant::now);
                                     }
-                                    if let Some(access_token) = acc {
-                                        let _ = child.kill().await;
-                                        return Ok(EduOneSession {
-                                            access_token,
-                                            refresh_token: captured_refresh,
-                                            profile_id: None,
-                                            student_profile_info_ids: Vec::new(),
-                                            extra: Default::default(),
-                                        });
+                                }
+                                if k.eq_ignore_ascii_case("x-refresh-token") {
+                                    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                        captured_refresh = Some(s.to_string());
                                     }
                                 }
                             }
                         }
 
-                        // Passive capture from sessionStorage poll
+                        // Passive capture from sessionStorage / cookie poll
                         if eval_req_id.is_some() && v["id"].as_u64() == eval_req_id {
                             if let Some(raw_json) = v["result"]["result"]["value"].as_str() {
                                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_json) {
                                     let acc = parsed["access_token"].as_str().unwrap_or("").trim();
                                     let refr = parsed["refresh_token"].as_str().unwrap_or("").trim();
                                     if !acc.is_empty() {
-                                        let _ = child.kill().await;
-                                        return Ok(EduOneSession {
-                                            access_token: acc.to_string(),
-                                            refresh_token: if refr.is_empty() {
-                                                captured_refresh
-                                            } else {
-                                                Some(refr.to_string())
-                                            },
-                                            profile_id: None,
-                                            student_profile_info_ids: Vec::new(),
-                                            extra: Default::default(),
-                                        });
+                                        captured_access = Some(acc.to_string());
+                                        access_captured_at.get_or_insert_with(Instant::now);
+                                    }
+                                    if !refr.is_empty() {
+                                        captured_refresh = Some(refr.to_string());
                                     }
                                 }
                             }

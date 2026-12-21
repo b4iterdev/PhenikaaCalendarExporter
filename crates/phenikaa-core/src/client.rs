@@ -1,6 +1,6 @@
 use crate::crypto::{
-    EduOneSession, API_BASE_URL, CALENDAR_EVENTS_PATH, CLIENT_DOMAIN, LOGIN_API_PATH,
-    PORTAL_BASE_URL, PROFILE_INFOS_API_PATH, PROFILE_TYPE, STUDY_MERGE_GAP_MINUTES,
+    EduOneSession, API_BASE_URL, CALENDAR_EVENTS_PATH, CHECK_AUTH_API_PATH, CLIENT_DOMAIN,
+    LOGIN_API_PATH, PORTAL_BASE_URL, PROFILE_INFOS_API_PATH, PROFILE_TYPE, STUDY_MERGE_GAP_MINUTES,
     USERS_ME_API_PATH,
 };
 use crate::ics::write_ics;
@@ -870,6 +870,53 @@ pub async fn login_with_credentials(
     Ok(session)
 }
 
+pub async fn refresh_eduone_session(
+    session: &mut EduOneSession,
+    base_url: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<bool, ClientError> {
+    if session.access_token.trim().is_empty() {
+        return Err(ClientError::MissingCredentials);
+    }
+    if session
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        return Ok(false);
+    }
+
+    let base = base_url.unwrap_or(API_BASE_URL).trim_end_matches('/');
+    let url = format!("{base}{CHECK_AUTH_API_PATH}");
+    let headers = eduone_headers(Some(session))?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout.unwrap_or(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()?;
+
+    wait_for_outbound_slot().await;
+    let resp = client.get(&url).send().await?;
+    let status = resp.status();
+    if matches!(status.as_u16(), 403 | 429 | 503) {
+        let retry_after_secs = parse_retry_after(resp.headers());
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ClientError::RateLimited {
+            status: status.as_u16(),
+            retry_after_secs,
+            body,
+        });
+    }
+
+    let rotated = apply_rotated_tokens(resp.headers(), session);
+    if status.as_u16() == 401 && !rotated {
+        return Ok(false);
+    }
+    Ok(rotated)
+}
+
 pub async fn fetch_calendar(
     session: &mut EduOneSession,
     start: NaiveDate,
@@ -886,7 +933,6 @@ pub async fn fetch_calendar(
 
     let base = base_url.unwrap_or(API_BASE_URL).trim_end_matches('/');
     let target_url = format!("{base}{CALENDAR_EVENTS_PATH}");
-    let headers = eduone_headers(Some(session))?;
 
     let mut query: Vec<(&str, String)> = vec![
         ("from_date", start.format("%Y-%m-%d").to_string()),
@@ -902,35 +948,55 @@ pub async fn fetch_calendar(
         }
     }
 
-    wait_for_outbound_slot().await;
+    let mut rotated_any = false;
+    let mut tried_refresh = false;
 
-    let client = reqwest::Client::builder()
-        .timeout(timeout.unwrap_or(Duration::from_secs(120)))
-        .redirect(reqwest::redirect::Policy::none())
-        .default_headers(headers)
-        .build()?;
+    let response = loop {
+        let headers = eduone_headers(Some(session))?;
+        wait_for_outbound_slot().await;
 
-    let response = client.get(&target_url).query(&query).send().await?;
+        let client = reqwest::Client::builder()
+            .timeout(timeout.unwrap_or(Duration::from_secs(120)))
+            .redirect(reqwest::redirect::Policy::none())
+            .default_headers(headers)
+            .build()?;
 
-    let status = response.status();
-    if status.as_u16() == 401 {
-        return Err(ClientError::SessionExpired);
-    }
-    if matches!(status.as_u16(), 403 | 429 | 503) {
-        let retry_after_secs = parse_retry_after(response.headers());
-        let body = response.text().await.unwrap_or_default();
-        return Err(ClientError::RateLimited {
-            status: status.as_u16(),
-            retry_after_secs,
-            body,
-        });
-    }
-    if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        return Err(ClientError::HttpStatus(status.as_u16(), text));
-    }
+        let response = client.get(&target_url).query(&query).send().await?;
+        let status = response.status();
 
-    let rotated = apply_rotated_tokens(response.headers(), session);
+        if status.as_u16() == 401 {
+            if !tried_refresh {
+                tried_refresh = true;
+                let rotated_on_401 = apply_rotated_tokens(response.headers(), session);
+                if rotated_on_401 {
+                    rotated_any = true;
+                    continue;
+                }
+                if refresh_eduone_session(session, base_url, timeout).await? {
+                    rotated_any = true;
+                    continue;
+                }
+            }
+            return Err(ClientError::SessionExpired);
+        }
+        if matches!(status.as_u16(), 403 | 429 | 503) {
+            let retry_after_secs = parse_retry_after(response.headers());
+            let body = response.text().await.unwrap_or_default();
+            return Err(ClientError::RateLimited {
+                status: status.as_u16(),
+                retry_after_secs,
+                body,
+            });
+        }
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(ClientError::HttpStatus(status.as_u16(), text));
+        }
+
+        break response;
+    };
+
+    let rotated = apply_rotated_tokens(response.headers(), session) || rotated_any;
     let body_text = response.text().await?;
     let api_res: EduOneEnvelope = serde_json::from_str(&body_text)?;
 

@@ -504,6 +504,7 @@ impl Database {
                 token_encrypted = ?,
                 token_fingerprint = ?,
                 status = ?,
+                last_sync_error = NULL,
                 updated_at = ?
             WHERE id = ?"#,
         )
@@ -1026,12 +1027,26 @@ mod tests {
             .unwrap();
         assert_eq!(session.status, STATUS_PENDING_LOGIN);
 
+        db.update_session_sync_result(
+            "sess-1",
+            "2026-08-01T00:00:00Z",
+            "error",
+            Some("core client error: EduOne session expired"),
+            Some(STATUS_NEEDS_HUMAN),
+        )
+        .await
+        .unwrap();
+        let expired = db.get_session_by_id("sess-1").await.unwrap().unwrap();
+        assert_eq!(expired.status, STATUS_NEEDS_HUMAN);
+        assert!(expired.last_sync_error.is_some());
+
         db.update_session_credentials("sess-1", "std-1", "enc-tok", "fp-1")
             .await
             .unwrap();
         let updated = db.get_session_by_id("sess-1").await.unwrap().unwrap();
         assert_eq!(updated.status, STATUS_ACTIVE);
         assert_eq!(updated.phenikaa_user_id.as_deref(), Some("std-1"));
+        assert!(updated.last_sync_error.is_none());
 
         db.record_sync_run(&NewSyncRun {
             session_id: "sess-1",
