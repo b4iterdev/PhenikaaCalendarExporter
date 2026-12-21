@@ -1,6 +1,6 @@
 use crate::crypto::TokenVault;
 use crate::db::{Database, GoogleConnection};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use phenikaa_core::crypto::TIMEZONE;
 use phenikaa_core::models::{clean_html_breaks, normalize_events, CalendarEvent};
 use serde::Serialize;
@@ -431,6 +431,7 @@ impl GoogleCalendarService {
         &self,
         session_id: &str,
         events: &[CalendarEvent],
+        window: Option<(NaiveDate, NaiveDate)>,
     ) -> Result<GoogleSyncResult, GoogleError> {
         let conn = match self.database.get_google_connection(session_id).await? {
             Some(c) => c,
@@ -458,22 +459,25 @@ impl GoogleCalendarService {
         let calendar_id = self.ensure_app_calendar(session_id, &access_token, &conn).await?;
 
         let normalized = normalize_events(events.to_vec());
-        let mut desired = HashMap::new();
+        let mut desired: HashMap<String, (serde_json::Value, Option<String>)> = HashMap::new();
         for ev in &normalized {
             let key = source_key(ev);
+            let event_date = ev
+                .start_datetime()
+                .map(|dt| dt.date().format("%Y-%m-%d").to_string());
             let mut body = google_event_body(ev);
             body["extendedProperties"] = serde_json::json!({
                 "private": {
                     APP_PRIVATE_KEY: key
                 }
             });
-            desired.insert(key, body);
+            desired.insert(key, (body, event_date));
         }
 
         let links = self.database.list_google_event_links(session_id, &calendar_id).await?;
-        let links_map: HashMap<String, String> = links
+        let links_map: HashMap<String, (String, Option<String>)> = links
             .into_iter()
-            .map(|l| (l.source_key, l.google_event_id))
+            .map(|l| (l.source_key, (l.google_event_id, l.event_date)))
             .collect();
 
         let mut created = 0;
@@ -487,8 +491,8 @@ impl GoogleCalendarService {
             encode_path_segment(&calendar_id)
         );
 
-        for (key, body) in &desired {
-            if let Some(event_id) = links_map.get(key) {
+        for (key, (body, event_date)) in &desired {
+            if let Some((event_id, existing_date)) = links_map.get(key) {
                 let event_url = format!("{events_url}/{}", encode_path_segment(event_id));
                 let res = self
                     .client
@@ -499,6 +503,18 @@ impl GoogleCalendarService {
                     .await?;
 
                 if res.status().is_success() {
+                    if existing_date.is_none() && event_date.is_some() {
+                        let _ = self
+                            .database
+                            .upsert_google_event_link(
+                                session_id,
+                                key,
+                                event_id,
+                                &calendar_id,
+                                event_date.as_deref(),
+                            )
+                            .await;
+                    }
                     updated += 1;
                 } else if res.status().as_u16() == 404 {
                     // Re-insert
@@ -513,7 +529,13 @@ impl GoogleCalendarService {
                         let inserted: serde_json::Value = post_res.json().await?;
                         if let Some(new_id) = inserted["id"].as_str() {
                             self.database
-                                .upsert_google_event_link(session_id, key, new_id, &calendar_id)
+                                .upsert_google_event_link(
+                                    session_id,
+                                    key,
+                                    new_id,
+                                    &calendar_id,
+                                    event_date.as_deref(),
+                                )
                                 .await?;
                             created += 1;
                         }
@@ -535,7 +557,13 @@ impl GoogleCalendarService {
                     let inserted: serde_json::Value = post_res.json().await?;
                     if let Some(new_id) = inserted["id"].as_str() {
                         self.database
-                            .upsert_google_event_link(session_id, key, new_id, &calendar_id)
+                            .upsert_google_event_link(
+                                session_id,
+                                key,
+                                new_id,
+                                &calendar_id,
+                                event_date.as_deref(),
+                            )
                             .await?;
                         created += 1;
                     }
@@ -545,9 +573,20 @@ impl GoogleCalendarService {
             }
         }
 
-        // Clean up deletions (only remove local link if Google confirmed deletion or 404/410)
-        for (key, event_id) in &links_map {
+        // Clean up deletions (only remove local link if Google confirmed deletion or 404/410).
+        // When syncing a bounded window, preserve events outside [win_start, win_end] and legacy
+        // links whose event_date is unknown so advancing the rolling window never deletes history.
+        for (key, (event_id, existing_date)) in &links_map {
             if !desired.contains_key(key) {
+                if let Some((win_start, win_end)) = window {
+                    let in_window = existing_date
+                        .as_deref()
+                        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                        .is_some_and(|d| d >= win_start && d <= win_end);
+                    if !in_window {
+                        continue;
+                    }
+                }
                 let event_url = format!("{events_url}/{}", encode_path_segment(event_id));
                 let del_res = self
                     .client

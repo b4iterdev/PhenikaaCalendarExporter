@@ -56,7 +56,7 @@ There is no separate `/auth/refresh` endpoint. When `X-Refresh-Token` is sent wi
 GET https://eduone.edu.vn/api/v1/student-academics/timetables/calendar-events?from_date=YYYY-MM-DD&to_date=YYYY-MM-DD&types=study&types=exam&types=experience
 ```
 
-- `from_date` and `to_date` are inclusive ISO dates (`YYYY-MM-DD`). Full academic year ranges (e.g., 12 months) are supported in a single request.
+- `from_date` and `to_date` are inclusive ISO dates (`YYYY-MM-DD`). EduOne enforces a maximum range of 366 days per request (`STUDENT_CALENDAR.DATE_RANGE_TOO_WIDE`); full academic year ranges (12 months) fit in a single request, and `fetch_calendar` automatically chunks wider ranges into sequential requests of at most 366 inclusive days.
 - `types` is a repeated query parameter (`study`, `exam`, `experience`).
 - `student_profile_info_ids` (optional repeated query parameter) filters specific student profiles when a student has multiple profiles.
 

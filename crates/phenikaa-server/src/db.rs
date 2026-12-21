@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS google_event_links (
     calendar_id TEXT NOT NULL DEFAULT 'primary',
     source_key TEXT NOT NULL,
     google_event_id TEXT NOT NULL,
+    event_date TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (session_id, calendar_id, source_key)
 );
@@ -267,6 +268,7 @@ pub struct GoogleEventLink {
     pub calendar_id: String,
     pub source_key: String,
     pub google_event_id: String,
+    pub event_date: Option<String>,
     pub updated_at: String,
 }
 
@@ -277,6 +279,7 @@ impl<'r> FromRow<'r, SqliteRow> for GoogleEventLink {
             calendar_id: row.try_get("calendar_id")?,
             source_key: row.try_get("source_key")?,
             google_event_id: row.try_get("google_event_id")?,
+            event_date: row.try_get("event_date").ok().flatten(),
             updated_at: row.try_get("updated_at")?,
         })
     }
@@ -350,6 +353,22 @@ impl Database {
             if !trimmed.is_empty() {
                 sqlx::query(trimmed).execute(&pool).await?;
             }
+        }
+
+        // Idempotent migration: ensure google_event_links.event_date exists on upgraded databases.
+        let link_rows = sqlx::query("PRAGMA table_info(google_event_links)")
+            .persistent(false)
+            .fetch_all(&pool)
+            .await?;
+        let has_event_date = link_rows.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "event_date")
+        });
+        if !has_event_date {
+            sqlx::query("ALTER TABLE google_event_links ADD COLUMN event_date TEXT")
+                .persistent(false)
+                .execute(&pool)
+                .await?;
         }
 
         Ok(Self { pool })
@@ -764,7 +783,7 @@ impl Database {
         calendar_id: &str,
     ) -> Result<Vec<GoogleEventLink>, DbError> {
         let rows = sqlx::query_as::<_, GoogleEventLink>(
-            "SELECT * FROM google_event_links WHERE session_id = ? AND calendar_id = ?",
+            "SELECT session_id, calendar_id, source_key, google_event_id, event_date, updated_at FROM google_event_links WHERE session_id = ? AND calendar_id = ?",
         )
         .bind(session_id)
         .bind(calendar_id)
@@ -779,20 +798,23 @@ impl Database {
         source_key: &str,
         google_event_id: &str,
         calendar_id: &str,
+        event_date: Option<&str>,
     ) -> Result<(), DbError> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             r#"INSERT INTO google_event_links (
-                session_id, calendar_id, source_key, google_event_id, updated_at
-            ) VALUES (?, ?, ?, ?, ?)
+                session_id, calendar_id, source_key, google_event_id, event_date, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id, calendar_id, source_key) DO UPDATE SET
                 google_event_id = excluded.google_event_id,
+                event_date = COALESCE(excluded.event_date, google_event_links.event_date),
                 updated_at = excluded.updated_at"#,
         )
         .bind(session_id)
         .bind(calendar_id)
         .bind(source_key)
         .bind(google_event_id)
+        .bind(event_date)
         .bind(&now)
         .execute(&self.pool)
         .await?;
@@ -1117,5 +1139,99 @@ mod tests {
         assert!(!db.delete_session("sess-del").await.unwrap());
         assert!(db.get_session_by_id("sess-del").await.unwrap().is_none());
         assert!(db.get_sync_runs("sess-del", 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_google_event_links_migration_and_event_date_preservation() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("legacy.db");
+
+        // Pre-seed a legacy database without google_event_links.event_date
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            sqlx::query(
+                r#"CREATE TABLE users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    oidc_subject TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )"#,
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                r#"CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    owner_user_id INTEGER NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    range_start TEXT,
+                    range_end TEXT,
+                    sync_interval_hours REAL NOT NULL DEFAULT 24.0,
+                    phenikaa_user_id TEXT,
+                    token_encrypted TEXT,
+                    token_fingerprint TEXT,
+                    last_sync_at TEXT,
+                    last_sync_status TEXT,
+                    last_sync_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )"#,
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                r#"CREATE TABLE google_event_links (
+                    session_id TEXT NOT NULL,
+                    calendar_id TEXT NOT NULL DEFAULT 'primary',
+                    source_key TEXT NOT NULL,
+                    google_event_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (session_id, calendar_id, source_key)
+                )"#,
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO users (id, oidc_subject, display_name, created_at) VALUES (1, 'u1', 'U', '2026-01-01T00:00:00Z')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO sessions (id, owner_user_id, label, status, created_at, updated_at) VALUES ('s1', 1, 'S', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO google_event_links (session_id, calendar_id, source_key, google_event_id, updated_at) VALUES ('s1', 'cal1', 'legacy-key', 'g-legacy', '2026-01-01T00:00:00Z')")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // Connecting runs idempotent migration
+        let db = Database::connect(&db_path).await.unwrap();
+        let links = db.list_google_event_links("s1", "cal1").await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].source_key, "legacy-key");
+        assert_eq!(links[0].event_date, None);
+
+        // Backfill date, then upsert with None must preserve the existing event_date
+        db.upsert_google_event_link("s1", "legacy-key", "g-legacy", "cal1", Some("2026-08-24"))
+            .await
+            .unwrap();
+        db.upsert_google_event_link("s1", "legacy-key", "g-legacy-2", "cal1", None)
+            .await
+            .unwrap();
+        let links = db.list_google_event_links("s1", "cal1").await.unwrap();
+        assert_eq!(links[0].google_event_id, "g-legacy-2");
+        assert_eq!(links[0].event_date.as_deref(), Some("2026-08-24"));
     }
 }

@@ -1,4 +1,4 @@
-use chrono::{Datelike, FixedOffset, NaiveDate, Utc};
+use chrono::{Datelike, FixedOffset, Months, NaiveDate, Utc};
 use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
@@ -17,6 +17,18 @@ pub const DEFAULT_ONESHOT_RATE_LIMIT_MAX: usize = 10;
 pub const DEFAULT_ONESHOT_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 pub const DEFAULT_RANGE_START_MONTH: u32 = 8;
 pub const DEFAULT_RANGE_START_DAY: u32 = 1;
+pub const DEFAULT_ROLLING_MONTHS_FORWARD: u32 = 5;
+
+pub fn rolling_window_range(today: Option<NaiveDate>) -> (NaiveDate, NaiveDate) {
+    let start = today.unwrap_or_else(|| {
+        let ict = FixedOffset::east_opt(7 * 3600).expect("valid +07:00 offset");
+        Utc::now().with_timezone(&ict).date_naive()
+    });
+    let end = start
+        .checked_add_months(Months::new(DEFAULT_ROLLING_MONTHS_FORWARD))
+        .unwrap_or(start);
+    (start, end)
+}
 
 pub fn academic_year_range(today: Option<NaiveDate>) -> (NaiveDate, NaiveDate) {
     let now = today.unwrap_or_else(|| {
@@ -240,5 +252,29 @@ mod tests {
         assert_eq!(cfg.sync_max_queue_size, DEFAULT_SYNC_MAX_QUEUE_SIZE);
         assert_eq!(cfg.sync_backoff_base_secs, DEFAULT_SYNC_BACKOFF_BASE_SECS);
         assert_eq!(cfg.sync_backoff_max_secs, DEFAULT_SYNC_BACKOFF_MAX_SECS);
+    }
+
+    #[test]
+    fn test_rolling_window_range_handles_month_ends_and_leap_years() {
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        assert_eq!(
+            rolling_window_range(Some(d(2026, 12, 21))),
+            (d(2026, 12, 21), d(2027, 5, 21))
+        );
+        // Jan 31 + 5 months -> Jun 30 (clamped)
+        assert_eq!(
+            rolling_window_range(Some(d(2026, 1, 31))),
+            (d(2026, 1, 31), d(2026, 6, 30))
+        );
+        // Sep 30 + 5 months -> Feb 28 (non-leap) and Feb 29 (leap)
+        assert_eq!(
+            rolling_window_range(Some(d(2026, 9, 30))),
+            (d(2026, 9, 30), d(2027, 2, 28))
+        );
+        assert_eq!(
+            rolling_window_range(Some(d(2027, 9, 30))),
+            (d(2027, 9, 30), d(2028, 2, 29))
+        );
     }
 }

@@ -1,4 +1,4 @@
-use crate::config::{academic_year_range, ServerConfig};
+use crate::config::{rolling_window_range, ServerConfig};
 use crate::db::{ApiToken, GoogleConnection, Session, SyncRun, STATUS_ACTIVE, STATUS_NEEDS_HUMAN};
 use crate::web::{escape_html, render_layout, Lang};
 use std::path::Path;
@@ -49,7 +49,7 @@ pub fn render_dashboard_page(
     default_sync_hours: f64,
 ) -> String {
     let vi = lang.is_vi();
-    let (def_start, def_end) = academic_year_range(None);
+    let (def_start, def_end) = rolling_window_range(None);
     let def_start_s = def_start.format("%Y-%m-%d").to_string();
     let def_end_s = def_end.format("%Y-%m-%d").to_string();
 
@@ -93,6 +93,11 @@ pub fn render_dashboard_page(
     } else {
         "Auto-syncs daily at 05:00 ICT"
     };
+    let rolling_create_note = if vi {
+        format!("Mặc định tự động trượt 5 tháng tới ({def_start_s} → {def_end_s}), tự dịch +1 ngày mỗi ngày mà không xóa lịch cũ. Để trống để dùng chế độ tự động.")
+    } else {
+        format!("Defaults to a rolling 5-month forward window ({def_start_s} → {def_end_s}) that advances daily without deleting past events. Leave dates blank for auto-rolling.")
+    };
     let btn_create = if vi { "Tạo phiên" } else { "Create session" };
 
     let mut sessions_html = String::new();
@@ -110,12 +115,13 @@ pub fn render_dashboard_page(
     </label>
     <label class="block space-y-1.5">
       <span class="block text-[13px] font-medium text-foreground">{lbl_from}</span>
-      <input type="date" name="range_start" value="{def_start_s}" required class="field-input font-mono tabular-nums">
+      <input type="date" name="range_start" class="field-input font-mono tabular-nums">
     </label>
     <label class="block space-y-1.5">
       <span class="block text-[13px] font-medium text-foreground">{lbl_to}</span>
-      <input type="date" name="range_end" value="{def_end_s}" required class="field-input font-mono tabular-nums">
+      <input type="date" name="range_end" class="field-input font-mono tabular-nums">
     </label>
+    <p class="text-xs leading-5 text-muted-foreground sm:col-span-3">{rolling_create_note}</p>
     <div class="flex flex-wrap items-center justify-between gap-3 sm:col-span-3">
       <button type="submit" class="btn-primary">{btn_create}</button>
       <span class="font-mono text-xs text-muted-foreground">{schedule_note}</span>
@@ -200,6 +206,30 @@ pub fn render_dashboard_page(
             let btn_save_token = if vi { "Cập nhật token" } else { "Save token" };
             let range_title = if vi { "Khoảng thời gian lịch" } else { "Calendar date range" };
             let btn_save_range = if vi { "Lưu khoảng thời gian" } else { "Save date range" };
+            let btn_reset_rolling = if vi {
+                "Dùng tự động 5 tháng tới"
+            } else {
+                "Use auto-rolling (5 months)"
+            };
+            let is_rolling = s.range_start.is_none() && s.range_end.is_none();
+            let range_mode_note = if is_rolling {
+                if vi {
+                    format!("Đang tự động trượt 5 tháng tới ({def_start_s} → {def_end_s}). Mỗi ngày tự dịch +1 ngày và giữ nguyên lịch đã qua.")
+                } else {
+                    format!("Auto-rolling 5 months forward ({def_start_s} → {def_end_s}). Advances daily without deleting past events.")
+                }
+            } else if vi {
+                "Đang dùng khoảng ngày cố định. Các sự kiện trước ngày bắt đầu vẫn được giữ nguyên.".to_string()
+            } else {
+                "Using a custom fixed range. Past events before the start date are preserved.".to_string()
+            };
+            let reset_rolling_btn = if is_rolling {
+                String::new()
+            } else {
+                format!(
+                    r#"<button type="submit" name="reset_rolling" value="1" formnovalidate class="btn-quiet">{btn_reset_rolling}</button>"#
+                )
+            };
             let exports_title = if vi { "Tệp đã xuất" } else { "Generated exports" };
             let no_exports_note = if vi {
                 "Chưa có tệp xuất nào. Đăng nhập cổng EduOne và nhấn Đồng bộ ngay."
@@ -392,6 +422,7 @@ pub fn render_dashboard_page(
           <h3 class="text-[15px] font-medium text-foreground">{range_title}</h3>
           <span class="font-mono text-[11px] text-muted-foreground">{schedule_note}</span>
         </div>
+        <p class="text-xs leading-5 text-muted-foreground">{range_mode_note}</p>
         <form method="post" action="/dashboard/sessions/{sid}/settings" class="grid gap-3 sm:grid-cols-2 items-end">
           <label class="block space-y-1">
             <span class="block text-xs font-medium text-secondary">{lbl_from}</span>
@@ -401,8 +432,9 @@ pub fn render_dashboard_page(
             <span class="block text-xs font-medium text-secondary">{lbl_to}</span>
             <input type="date" name="range_end" value="{r_end}" required class="field-input bg-card font-mono text-xs tabular-nums">
           </label>
-          <div class="sm:col-span-2">
+          <div class="flex flex-wrap gap-2 sm:col-span-2">
             <button type="submit" class="btn-quiet">{btn_save_range}</button>
+            {reset_rolling_btn}
           </div>
         </form>
       </div>

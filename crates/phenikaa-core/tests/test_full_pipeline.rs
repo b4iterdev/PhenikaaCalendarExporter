@@ -516,3 +516,90 @@ async fn test_fetch_calendar_401_without_refresh_token_skips_check_auth() {
     expired_cal.assert_hits(1);
     check_auth.assert_hits(0);
 }
+
+#[tokio::test]
+async fn test_fetch_calendar_chunks_ranges_exceeding_366_days() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = MockServer::start();
+
+    let chunk1_body = r#"{
+        "success": true,
+        "data": {
+            "data": [
+                {
+                    "type": "exam",
+                    "title": "Midterm 2025",
+                    "start_at": "2025-11-19T09:30:00Z",
+                    "end_at": "2025-11-19T11:00:00Z",
+                    "location": "A1-101",
+                    "profile": { "id": "profile-uuid-1" },
+                    "exam": {
+                        "course": { "code": "CSE101", "name": "Intro CS" },
+                        "component_title": "Midterm",
+                        "exam_session_code": "CA1"
+                    }
+                }
+            ]
+        }
+    }"#;
+
+    let chunk2_body = r#"{
+        "success": true,
+        "data": {
+            "data": [
+                {
+                    "type": "exam",
+                    "title": "Final 2027",
+                    "start_at": "2027-01-15T09:30:00Z",
+                    "end_at": "2027-01-15T11:00:00Z",
+                    "location": "A2-202",
+                    "profile": { "id": "profile-uuid-1" },
+                    "exam": {
+                        "course": { "code": "CSE202", "name": "Algorithms" },
+                        "component_title": "Final",
+                        "exam_session_code": "CA2"
+                    }
+                }
+            ]
+        }
+    }"#;
+
+    let chunk1 = server.mock(|when, then| {
+        when.method(GET)
+            .path(CALENDAR_EVENTS_PATH)
+            .query_param("from_date", "2025-08-01")
+            .query_param("to_date", "2026-08-01")
+            .header("x-access-token", "tok-1");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .header("X-Access-Token", "tok-2")
+            .body(chunk1_body);
+    });
+
+    let chunk2 = server.mock(|when, then| {
+        when.method(GET)
+            .path(CALENDAR_EVENTS_PATH)
+            .query_param("from_date", "2026-08-02")
+            .query_param("to_date", "2027-07-31")
+            .header("x-access-token", "tok-2");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .body(chunk2_body);
+    });
+
+    let mut session = EduOneSession::new("tok-1");
+    let start = NaiveDate::from_ymd_opt(2025, 8, 1).unwrap();
+    let end = NaiveDate::from_ymd_opt(2027, 7, 31).unwrap();
+
+    let (events, rotated) = fetch_calendar(&mut session, start, end, Some(&server.base_url()), None)
+        .await
+        .unwrap();
+
+    chunk1.assert_hits(1);
+    chunk2.assert_hits(1);
+    assert!(rotated);
+    assert_eq!(session.access_token, "tok-2");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].ngay_hoc, "19/11/2025");
+    assert_eq!(events[1].ngay_hoc, "15/01/2027");
+}

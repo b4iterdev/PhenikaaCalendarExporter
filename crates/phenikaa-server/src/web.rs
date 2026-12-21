@@ -1,5 +1,5 @@
 use crate::api_v1::{api_router, AppState};
-use crate::config::{academic_year_range, ServerConfig};
+use crate::config::{rolling_window_range, ServerConfig};
 use crate::db::Database;
 use crate::login_broker::{validate_event, LoginBroker, RawBrokerEvent};
 use crate::pages::{
@@ -140,6 +140,27 @@ fn sanitize_web_interval(val: Option<f64>, fallback: f64) -> f64 {
     safe.clamp(1.0, 168.0)
 }
 
+fn normalize_url_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let u = reqwest::Url::parse(trimmed).ok()?;
+    let h = u.host_str()?;
+    Some(match u.port() {
+        Some(80) | Some(443) | None => h.to_string(),
+        Some(p) => format!("{h}:{p}"),
+    })
+}
+
+fn normalize_host_header(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    normalize_url_host(&format!("http://{trimmed}"))
+}
+
 pub(crate) fn check_same_origin(headers: &HeaderMap, config: &ServerConfig) -> Result<(), Response> {
     let sfs = headers
         .get("sec-fetch-site")
@@ -150,37 +171,68 @@ pub(crate) fn check_same_origin(headers: &HeaderMap, config: &ServerConfig) -> R
             return Err((StatusCode::FORBIDDEN, "Cross-site request blocked").into_response());
         }
     }
-    let expected_host = headers
+    let is_sec_fetch_same_origin = sfs.is_some_and(|v| v.eq_ignore_ascii_case("same-origin"));
+
+    let mut expected_hosts = Vec::new();
+    if let Some(h) = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| {
-            reqwest::Url::parse(&config.base_url).ok().and_then(|u| {
-                u.host_str().map(|h| match u.port() {
-                    Some(p) => format!("{h}:{p}"),
-                    None => h.to_string(),
-                })
-            })
-        });
-    let candidate = headers
+        .and_then(normalize_host_header)
+    {
+        expected_hosts.push(h);
+    }
+    if let Some(h) = normalize_url_host(&config.base_url) {
+        if !expected_hosts.iter().any(|e| e.eq_ignore_ascii_case(&h)) {
+            expected_hosts.push(h);
+        }
+    }
+
+    let origin_raw = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .or_else(|| headers.get(header::REFERER).and_then(|v| v.to_str().ok()));
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let origin_is_null = origin_raw.is_some_and(|s| s.eq_ignore_ascii_case("null"));
+
+    let candidate = if origin_is_null {
+        headers
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        origin_raw.or_else(|| {
+            headers
+                .get(header::REFERER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    };
+
     if let Some(raw) = candidate {
-        let cand_host = reqwest::Url::parse(raw).ok().and_then(|u| {
-            u.host_str().map(|h| match u.port() {
-                Some(p) => format!("{h}:{p}"),
-                None => h.to_string(),
-            })
-        });
-        if let (Some(ch), Some(eh)) = (cand_host, expected_host) {
-            if !ch.eq_ignore_ascii_case(&eh) {
-                return Err((StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response());
+        let Some(ch) = normalize_url_host(raw) else {
+            return Err((StatusCode::FORBIDDEN, "Invalid Origin or Referer header").into_response());
+        };
+        if !expected_hosts.is_empty() {
+            if expected_hosts.iter().any(|eh| eh.eq_ignore_ascii_case(&ch)) {
+                return Ok(());
             }
+            return Err((StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response());
+        }
+        if is_sec_fetch_same_origin {
             return Ok(());
         }
         return Err((StatusCode::FORBIDDEN, "Invalid Origin or Referer header").into_response());
     }
+
+    if origin_is_null {
+        if is_sec_fetch_same_origin {
+            return Ok(());
+        }
+        return Err((StatusCode::FORBIDDEN, "Invalid Origin or Referer header").into_response());
+    }
+
     if matches!(sfs, Some(v) if v.eq_ignore_ascii_case("same-origin") || v.eq_ignore_ascii_case("same-site") || v.eq_ignore_ascii_case("none")) {
         return Ok(());
     }
@@ -395,7 +447,7 @@ pub(crate) fn render_layout(title: &str, active: &str, lang: Lang, current_path:
 
 fn render_quick_export_page(lang: Lang) -> String {
     let vi = lang.is_vi();
-    let (default_start, default_end) = academic_year_range(None);
+    let (default_start, default_end) = rolling_window_range(None);
     let start_str = default_start.format("%Y-%m-%d").to_string();
     let end_str = default_end.format("%Y-%m-%d").to_string();
 
@@ -1271,6 +1323,8 @@ struct UpdateSessionSettingsForm {
     range_start: Option<String>,
     range_end: Option<String>,
     sync_interval_hours: Option<f64>,
+    #[serde(default)]
+    reset_rolling: Option<String>,
 }
 
 async fn dashboard_handler(
@@ -1335,21 +1389,24 @@ async fn create_dashboard_session_handler(
     let r_start = form
         .range_start
         .as_deref()
-        .and_then(parse_flexible_date)
-        .map(|d| d.format("%Y-%m-%d").to_string());
+        .and_then(parse_flexible_date);
     let r_end = form
         .range_end
         .as_deref()
-        .and_then(parse_flexible_date)
-        .map(|d| d.format("%Y-%m-%d").to_string());
+        .and_then(parse_flexible_date);
+    if let (Some(s), Some(e)) = (r_start, r_end) {
+        if s > e {
+            return (StatusCode::BAD_REQUEST, "Start date must not be after end date").into_response();
+        }
+    }
     let _ = state
         .database
         .create_session(
             &sid,
             owner_id,
             label,
-            r_start.as_deref(),
-            r_end.as_deref(),
+            r_start.map(|d| d.format("%Y-%m-%d").to_string()).as_deref(),
+            r_end.map(|d| d.format("%Y-%m-%d").to_string()).as_deref(),
             interval,
         )
         .await;
@@ -1375,19 +1432,24 @@ async fn update_dashboard_session_settings_handler(
     if existing.owner_user_id != owner_id {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
-    let r_start = form
-        .range_start
+    let reset_rolling = form
+        .reset_rolling
         .as_deref()
-        .and_then(parse_flexible_date);
-    let r_end = form
-        .range_end
-        .as_deref()
-        .and_then(parse_flexible_date);
-    if let (Some(s), Some(e)) = (r_start, r_end) {
-        if s > e {
-            return (StatusCode::BAD_REQUEST, "Start date must not be after end date").into_response();
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let (r_start, r_end) = if reset_rolling {
+        (None, None)
+    } else {
+        let s = form.range_start.as_deref().and_then(parse_flexible_date);
+        let e = form.range_end.as_deref().and_then(parse_flexible_date);
+        if let (Some(sv), Some(ev)) = (s, e) {
+            if sv > ev {
+                return (StatusCode::BAD_REQUEST, "Start date must not be after end date")
+                    .into_response();
+            }
         }
-    }
+        (s, e)
+    };
     let interval = sanitize_web_interval(form.sync_interval_hours, state.config.sync_interval_hours);
     let _ = state
         .database
@@ -2130,7 +2192,7 @@ pub fn create_app(
         .layer(
             tower_http::set_header::SetResponseHeaderLayer::overriding(
                 header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
+                HeaderValue::from_static("same-origin"),
             ),
         )
 }
