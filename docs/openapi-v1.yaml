@@ -109,19 +109,23 @@
             "type": "string",
             "description": "End date: YYYY-MM-DD or DD/MM/YYYY."
           },
-          "userId": {
+          "email": {
             "type": "string"
           },
-          "tokenJWT": {
+          "password": {
             "type": "string",
             "writeOnly": true
           },
-          "bootstrapHtml": {
+          "accessToken": {
+            "type": "string",
+            "writeOnly": true
+          },
+          "refreshToken": {
             "type": "string",
             "writeOnly": true
           }
         },
-        "description": "Provide either bootstrapHtml or both userId and tokenJWT."
+        "description": "Provide either email and password, or accessToken (with optional refreshToken)."
       },
       "SessionRequest": {
         "type": "object",

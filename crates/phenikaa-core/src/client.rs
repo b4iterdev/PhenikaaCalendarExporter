@@ -1,31 +1,40 @@
 use crate::crypto::{
-    xor_b64_decode, xor_b64_encode, BootstrapSession, CALENDAR_ACTION, CALENDAR_ACTION_KEY,
-    CALENDAR_API_PATH, PORTAL_BASE_URL, RESPONSE_KEY,
+    EduOneSession, API_BASE_URL, CALENDAR_EVENTS_PATH, CLIENT_DOMAIN, LOGIN_API_PATH,
+    PORTAL_BASE_URL, PROFILE_INFOS_API_PATH, PROFILE_TYPE, STUDY_MERGE_GAP_MINUTES,
+    USERS_ME_API_PATH,
 };
 use crate::ics::write_ics;
-use crate::models::{normalize_events, CalendarEvent, ExportSummary};
+use crate::models::{clean_html_breaks, normalize_events, CalendarEvent, ExportSummary};
 use crate::xlsx::write_xlsx;
-use chrono::NaiveDate;
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, Timelike};
+use regex::Regex;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONNECTION,
-    CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONNECTION, CONTENT_TYPE, ORIGIN,
+    REFERER, USER_AGENT,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-static LAST_REQUEST_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
-static RATE_LIMIT_MUTEX: Mutex<()> = Mutex::const_new(());
-const MIN_OUTBOUND_INTERVAL_MS: u64 = 1000;
+static RATE_LIMIT_MUTEX: Mutex<Option<tokio::time::Instant>> = Mutex::const_new(None);
+static OUTBOUND_MIN_INTERVAL_MS: AtomicU64 = AtomicU64::new(2000);
+static OUTBOUND_JITTER_MS: AtomicU64 = AtomicU64::new(500);
+static JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
+const DEFAULT_EVENT_TYPES: [&str; 3] = ["study", "exam", "experience"];
+
+static PERIOD_NUM_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)").unwrap());
 
 #[derive(Error, Debug)]
 pub enum ClientError {
     #[error("start date must not be after end date")]
     InvalidDateRange,
-    #[error("session requires userId and tokenJWT")]
+    #[error("session requires access_token")]
     MissingCredentials,
     #[error("crypto error: {0}")]
     Crypto(#[from] crate::crypto::CryptoError),
@@ -33,11 +42,17 @@ pub enum ClientError {
     Json(#[from] serde_json::Error),
     #[error("http request failed: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Phenikaa session expired; log in again and refresh the authentication source")]
+    #[error("EduOne session expired; sign in again and refresh your tokens")]
     SessionExpired,
-    #[error("Phenikaa API returned HTTP {0}: {1}")]
+    #[error("EduOne rate-limited or blocked request (HTTP {status}): {body}")]
+    RateLimited {
+        status: u16,
+        retry_after_secs: Option<u64>,
+        body: String,
+    },
+    #[error("EduOne API returned HTTP {0}: {1}")]
     HttpStatus(u16, String),
-    #[error("Phenikaa API error: {0}")]
+    #[error("EduOne API error: {0}")]
     ApiError(String),
     #[error("no calendar events found")]
     NoEventsFound,
@@ -47,105 +62,60 @@ pub enum ClientError {
     Io(#[from] std::io::Error),
 }
 
+pub fn configure_outbound_pacing(min_interval_ms: u64, jitter_ms: u64) {
+    OUTBOUND_MIN_INTERVAL_MS.store(min_interval_ms, Ordering::SeqCst);
+    OUTBOUND_JITTER_MS.store(jitter_ms, Ordering::SeqCst);
+}
+
+fn compute_jitter_ms(max_jitter_ms: u64) -> u64 {
+    if max_jitter_ms == 0 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos ^ seq.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    if max_jitter_ms == u64::MAX {
+        mixed
+    } else {
+        mixed % (max_jitter_ms + 1)
+    }
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
 pub async fn wait_for_outbound_slot() {
-    let _guard = RATE_LIMIT_MUTEX.lock().await;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    let last = LAST_REQUEST_TIMESTAMP.load(Ordering::SeqCst);
-    if now < last + MIN_OUTBOUND_INTERVAL_MS {
-        let sleep_ms = (last + MIN_OUTBOUND_INTERVAL_MS) - now;
-        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+    let mut last_guard = RATE_LIMIT_MUTEX.lock().await;
+    let min_interval_ms = OUTBOUND_MIN_INTERVAL_MS.load(Ordering::SeqCst);
+    let jitter_ms = OUTBOUND_JITTER_MS.load(Ordering::SeqCst);
+    let required_gap = Duration::from_millis(min_interval_ms.saturating_add(compute_jitter_ms(jitter_ms)));
+
+    if !required_gap.is_zero() {
+        if let Some(last) = *last_guard {
+            let elapsed = last.elapsed();
+            if elapsed < required_gap {
+                tokio::time::sleep(required_gap - elapsed).await;
+            }
+        }
     }
-    let after_now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    LAST_REQUEST_TIMESTAMP.store(after_now, Ordering::SeqCst);
+    *last_guard = Some(tokio::time::Instant::now());
 }
 
-#[derive(Serialize)]
-struct CalendarRequestPayload<'a> {
-    action: &'a str,
-    func: &'a str,
-    #[serde(rename = "iM")]
-    im: &'a str,
-    #[serde(rename = "strQLSV_NguoiHoc_Id")]
-    str_qlsv_nguoi_hoc_id: &'a str,
-    #[serde(rename = "strNgayBatDau")]
-    str_ngay_bat_dau: String,
-    #[serde(rename = "strNgayKetThuc")]
-    str_ngay_ket_thuc: String,
-    #[serde(rename = "strChucNang_Id")]
-    str_chuc_nang_id: &'a str,
-    #[serde(rename = "strNguoiThucHien_Id")]
-    str_nguoi_thuc_hien_id: &'a str,
-}
-
-#[derive(Deserialize)]
-struct ApiResponse {
-    #[serde(rename = "Success")]
-    success: Option<bool>,
-    #[serde(rename = "Message")]
-    message: Option<String>,
-    #[serde(rename = "Data")]
-    data: Option<serde_json::Value>,
-}
-
-pub async fn fetch_calendar(
-    session: &BootstrapSession,
-    start: NaiveDate,
-    end: NaiveDate,
-    base_url: Option<&str>,
-    timeout: Option<Duration>,
-) -> Result<Vec<CalendarEvent>, ClientError> {
-    if start > end {
-        return Err(ClientError::InvalidDateRange);
-    }
-    if session.user_id.is_empty() || session.token_jwt.is_empty() {
-        return Err(ClientError::MissingCredentials);
-    }
-
-    let payload = CalendarRequestPayload {
-        action: CALENDAR_ACTION,
-        func: "pkg_congthongtin_hssv_thongtin.LayDSLichCaNhan",
-        im: RESPONSE_KEY,
-        str_qlsv_nguoi_hoc_id: &session.user_id,
-        str_ngay_bat_dau: start.format("%d/%m/%Y").to_string(),
-        str_ngay_ket_thuc: end.format("%d/%m/%Y").to_string(),
-        str_chuc_nang_id: "",
-        str_nguoi_thuc_hien_id: &session.user_id,
-    };
-
-    let json_bytes = serde_json::to_vec(&payload)?;
-    let json_str = String::from_utf8(json_bytes).unwrap();
-    let encrypted = xor_b64_encode(&json_str, CALENDAR_ACTION_KEY)?;
-
-    let base = base_url.unwrap_or(PORTAL_BASE_URL).trim_end_matches('/');
-    let target_url = format!("{base}{CALENDAR_API_PATH}");
-
+fn eduone_headers(session: Option<&EduOneSession>) -> Result<HeaderMap, ClientError> {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {}", session.token_jwt))
-            .map_err(|_| ClientError::MissingCredentials)?,
-    );
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/x-www-form-urlencoded; charset=UTF-8"),
-    );
-    headers.insert(
-        ACCEPT,
-        HeaderValue::from_static("application/json, text/javascript, */*; q=0.01"),
-    );
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(
         ACCEPT_LANGUAGE,
         HeaderValue::from_static("vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"),
-    );
-    headers.insert(
-        HeaderName::from_static("x-requested-with"),
-        HeaderValue::from_static("XMLHttpRequest"),
     );
     headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
     headers.insert(
@@ -157,16 +127,778 @@ pub async fn fetch_calendar(
     headers.insert(ORIGIN, HeaderValue::from_static(PORTAL_BASE_URL));
     headers.insert(
         REFERER,
-        HeaderValue::from_static("https://qldtbeta.phenikaa-uni.edu.vn/congsinhvien/index.aspx"),
+        HeaderValue::from_static("https://student.eduone.edu.vn/"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-client-domain"),
+        HeaderValue::from_static(CLIENT_DOMAIN),
+    );
+    headers.insert(
+        HeaderName::from_static("x-profile-type"),
+        HeaderValue::from_static(PROFILE_TYPE),
     );
 
-    if let Some(c) = session.extra.get("cookies").and_then(|v| v.as_str()) {
-        if let Ok(val) = HeaderValue::from_str(c) {
-            headers.insert(COOKIE, val);
+    if let Some(sess) = session {
+        let access = sess.access_token.trim();
+        if !access.is_empty() {
+            headers.insert(
+                HeaderName::from_static("x-access-token"),
+                HeaderValue::from_str(access).map_err(|_| ClientError::MissingCredentials)?,
+            );
         }
-    } else if let Some(ac) = session.extra.get("authCookie").and_then(|v| v.as_str()) {
-        if let Ok(val) = HeaderValue::from_str(&format!(".Auth={ac}")) {
-            headers.insert(COOKIE, val);
+        if let Some(ref refresh) = sess.refresh_token {
+            let trimmed = refresh.trim();
+            if !trimmed.is_empty() {
+                if let Ok(val) = HeaderValue::from_str(trimmed) {
+                    headers.insert(HeaderName::from_static("x-refresh-token"), val);
+                }
+            }
+        }
+    }
+    Ok(headers)
+}
+
+fn apply_rotated_tokens(headers: &HeaderMap, session: &mut EduOneSession) -> bool {
+    let mut rotated = false;
+    if let Some(new_access) = headers
+        .get("x-access-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if new_access != session.access_token {
+            session.access_token = new_access.to_string();
+            rotated = true;
+        }
+    }
+    if let Some(new_refresh) = headers
+        .get("x-refresh-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if session.refresh_token.as_deref() != Some(new_refresh) {
+            session.refresh_token = Some(new_refresh.to_string());
+            rotated = true;
+        }
+    }
+    rotated
+}
+
+#[derive(Deserialize)]
+struct EduOneEnvelope {
+    success: Option<bool>,
+    message: Option<String>,
+    error: Option<serde_json::Value>,
+    data: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct LoginRequest<'a> {
+    username: &'a str,
+    password: &'a str,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawEduOneEvent {
+    #[serde(rename = "type", default)]
+    pub event_type: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub start_at: Option<String>,
+    #[serde(default)]
+    pub end_at: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub course_code: Option<String>,
+    #[serde(default)]
+    pub profile: Option<RawProfile>,
+    #[serde(default)]
+    pub study: Option<RawStudy>,
+    #[serde(default)]
+    pub exam: Option<RawExam>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawProfile {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub academic_program_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawCourse {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawSectionClass {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawStudy {
+    #[serde(default)]
+    pub course: Option<RawCourse>,
+    #[serde(default)]
+    pub course_code: Option<String>,
+    #[serde(default)]
+    pub section_class: Option<RawSectionClass>,
+    #[serde(default)]
+    pub section_class_id: Option<String>,
+    #[serde(default)]
+    pub section_class_code: Option<String>,
+    #[serde(default)]
+    pub section_class_name: Option<String>,
+    #[serde(default)]
+    pub session_type: Option<String>,
+    #[serde(default)]
+    pub period_session_name: Option<String>,
+    #[serde(default)]
+    pub lecturers: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub replacement_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawExam {
+    #[serde(default)]
+    pub course: Option<RawCourse>,
+    #[serde(default)]
+    pub component_title: Option<String>,
+    #[serde(default)]
+    pub exam_session_name: Option<String>,
+    #[serde(default)]
+    pub exam_session_code: Option<String>,
+    #[serde(default)]
+    pub exam_session: Option<String>,
+    #[serde(default)]
+    pub exam_format_name: Option<String>,
+    #[serde(default)]
+    pub exam_format: Option<String>,
+    #[serde(default)]
+    pub candidate_number: Option<String>,
+    #[serde(default)]
+    pub exam_number: Option<String>,
+    #[serde(default)]
+    pub classroom_name: Option<String>,
+}
+
+fn parse_iso_local(value: &str) -> Option<NaiveDateTime> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let vn_offset = FixedOffset::east_opt(7 * 3600)?;
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&vn_offset).naive_local());
+    }
+    NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S").ok()
+}
+
+fn parse_period_number(period_name: Option<&str>) -> Option<i64> {
+    let text = period_name?.trim();
+    if text.is_empty() || text.to_lowercase().contains("không xác định") {
+        return None;
+    }
+    PERIOD_NUM_REGEX
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<i64>().ok())
+}
+
+fn extract_lecturers(values: &[serde_json::Value]) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in values {
+        let name = if let Some(s) = item.as_str() {
+            s.trim().to_string()
+        } else if let Some(obj) = item.as_object() {
+            obj.get("name")
+                .or_else(|| obj.get("full_name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            String::new()
+        };
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn session_period_label(dt: NaiveDateTime) -> &'static str {
+    if dt.hour() < 12 {
+        "Sáng"
+    } else if dt.hour() < 18 {
+        "Chiều"
+    } else {
+        "Tối"
+    }
+}
+
+fn stable_event_id(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    let joined = parts
+        .iter()
+        .map(|s| s.trim())
+        .collect::<Vec<_>>()
+        .join("|");
+    hasher.update(joined.as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    format!("eduone-{}", &hex[..24])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct StudyMergeKey {
+    profile_id: String,
+    local_date: String,
+    section_key: String,
+    location: String,
+    sorted_lecturers: Vec<String>,
+    session_type: String,
+}
+
+struct StudyBlock {
+    merge_key: StudyMergeKey,
+    profile_id: String,
+    course_name: String,
+    course_code: String,
+    section_id: String,
+    section_code: String,
+    section_name: String,
+    location: String,
+    lecturers: Vec<String>,
+    periods: Vec<i64>,
+    replacement_reason: String,
+    start_dt: NaiveDateTime,
+    end_dt: NaiveDateTime,
+}
+
+pub fn convert_eduone_events(raw_events: Vec<RawEduOneEvent>) -> Vec<CalendarEvent> {
+    let mut study_items: Vec<StudyBlock> = Vec::new();
+    let mut converted: Vec<CalendarEvent> = Vec::new();
+
+    for raw in raw_events {
+        let Some(start_str) = raw.start_at.as_deref() else {
+            continue;
+        };
+        let Some(end_str) = raw.end_at.as_deref() else {
+            continue;
+        };
+        let (Some(start_dt), Some(end_dt)) = (parse_iso_local(start_str), parse_iso_local(end_str))
+        else {
+            continue;
+        };
+
+        let event_type = raw
+            .event_type
+            .as_deref()
+            .unwrap_or("study")
+            .trim()
+            .to_lowercase();
+        let profile = raw.profile.unwrap_or_default();
+        let profile_id = profile.id.unwrap_or_default().trim().to_string();
+        let program_name = clean_html_breaks(profile.academic_program_name.as_deref());
+        let title = clean_html_breaks(raw.title.as_deref());
+        let location = clean_html_breaks(raw.location.as_deref());
+
+        if event_type == "study" {
+            let study = raw.study.unwrap_or_default();
+            let course = study.course.unwrap_or_default();
+            let section_class = study.section_class.unwrap_or_default();
+            let course_name = if !title.is_empty() {
+                title
+            } else {
+                clean_html_breaks(course.name.as_deref())
+            };
+            let course_code = clean_html_breaks(
+                course
+                    .code
+                    .as_deref()
+                    .or(study.course_code.as_deref())
+                    .or(raw.course_code.as_deref()),
+            );
+            let section_id = clean_html_breaks(study.section_class_id.as_deref());
+            let section_code = clean_html_breaks(
+                study
+                    .section_class_code
+                    .as_deref()
+                    .or(section_class.code.as_deref()),
+            );
+            let section_name = clean_html_breaks(
+                study
+                    .section_class_name
+                    .as_deref()
+                    .or(section_class.name.as_deref())
+                    .or(if section_code.is_empty() {
+                        None
+                    } else {
+                        Some(section_code.as_str())
+                    }),
+            );
+            let lecturers = extract_lecturers(&study.lecturers);
+            let mut sorted_lecturers = lecturers.clone();
+            sorted_lecturers.sort();
+            let session_type = clean_html_breaks(study.session_type.as_deref());
+            let period = parse_period_number(study.period_session_name.as_deref());
+            let replacement_reason = clean_html_breaks(study.replacement_reason.as_deref());
+
+            let section_key = if !section_id.is_empty() {
+                section_id.clone()
+            } else if !section_code.is_empty() {
+                section_code.clone()
+            } else {
+                course_name.clone()
+            };
+
+            let merge_key = StudyMergeKey {
+                profile_id: profile_id.clone(),
+                local_date: format!(
+                    "{:04}-{:02}-{:02}",
+                    start_dt.year(),
+                    start_dt.month(),
+                    start_dt.day()
+                ),
+                section_key,
+                location: location.clone(),
+                sorted_lecturers,
+                session_type,
+            };
+
+            study_items.push(StudyBlock {
+                merge_key,
+                profile_id,
+                course_name,
+                course_code,
+                section_id,
+                section_code,
+                section_name,
+                location,
+                lecturers,
+                periods: period.into_iter().collect(),
+                replacement_reason,
+                start_dt,
+                end_dt,
+            });
+        } else if event_type == "exam" {
+            let exam = raw.exam.unwrap_or_default();
+            let course = exam.course.unwrap_or_default();
+            let course_name = if !title.is_empty() {
+                title
+            } else {
+                clean_html_breaks(course.name.as_deref())
+            };
+            let course_code =
+                clean_html_breaks(course.code.as_deref().or(raw.course_code.as_deref()));
+            let component = clean_html_breaks(exam.component_title.as_deref());
+            let session_name = clean_html_breaks(
+                exam.exam_session_name
+                    .as_deref()
+                    .or(exam.exam_session.as_deref()),
+            );
+            let session_code = clean_html_breaks(exam.exam_session_code.as_deref());
+            let exam_format = clean_html_breaks(
+                exam.exam_format_name
+                    .as_deref()
+                    .or(exam.exam_format.as_deref()),
+            );
+            let candidate_number = clean_html_breaks(
+                exam.candidate_number
+                    .as_deref()
+                    .or(exam.exam_number.as_deref()),
+            );
+            let room = if !location.is_empty() {
+                location
+            } else {
+                clean_html_breaks(exam.classroom_name.as_deref())
+            };
+
+            let section_label = [component, session_name.clone(), exam_format]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let note = if !candidate_number.is_empty() {
+                format!("SBD: {candidate_number}")
+            } else {
+                String::new()
+            };
+
+            let id_course = if !course_code.is_empty() {
+                course_code.as_str()
+            } else {
+                course_name.as_str()
+            };
+            let id_sess = if !session_code.is_empty() {
+                session_code.as_str()
+            } else {
+                session_name.as_str()
+            };
+            let iso = start_dt.format("%Y-%m-%dT%H:%M:%S").to_string();
+            let event_id = stable_event_id(&["exam", &profile_id, id_course, id_sess, &iso]);
+
+            let mut extra = HashMap::new();
+            extra.insert(
+                "EDUONE_TYPE".to_string(),
+                serde_json::Value::String("exam".to_string()),
+            );
+            if !course_code.is_empty() {
+                extra.insert(
+                    "COURSE_CODE".to_string(),
+                    serde_json::Value::String(course_code),
+                );
+            }
+
+            converted.push(CalendarEvent {
+                id: Some(event_id),
+                ten_hoc_phan: Some(course_name),
+                ten_lop_hoc_phan: Some(section_label),
+                dang_ky_lop_hoc_phan_ten: None,
+                ngay_hoc: start_dt.format("%d/%m/%Y").to_string(),
+                gio_bat_dau: Some(start_dt.hour() as f64),
+                phut_bat_dau: Some(start_dt.minute() as f64),
+                gio_ket_thuc: Some(end_dt.hour() as f64),
+                phut_ket_thuc: Some(end_dt.minute() as f64),
+                tiet_bat_dau: None,
+                tiet_ket_thuc: None,
+                ten_phong_hoc: Some(room),
+                phong_hoc_ten: None,
+                giang_vien: Some(String::new()),
+                phan_loai: Some("LICHTHI".to_string()),
+                buoi_hoc: Some(session_period_label(start_dt).to_string()),
+                thong_tin_chuyen_can: Some(note),
+                extra,
+            });
+        } else {
+            let iso = start_dt.format("%Y-%m-%dT%H:%M:%S").to_string();
+            let event_id = stable_event_id(&[&event_type, &profile_id, &title, &location, &iso]);
+            let mut extra = HashMap::new();
+            extra.insert(
+                "EDUONE_TYPE".to_string(),
+                serde_json::Value::String(event_type),
+            );
+            converted.push(CalendarEvent {
+                id: Some(event_id),
+                ten_hoc_phan: Some(title),
+                ten_lop_hoc_phan: Some(program_name),
+                dang_ky_lop_hoc_phan_ten: None,
+                ngay_hoc: start_dt.format("%d/%m/%Y").to_string(),
+                gio_bat_dau: Some(start_dt.hour() as f64),
+                phut_bat_dau: Some(start_dt.minute() as f64),
+                gio_ket_thuc: Some(end_dt.hour() as f64),
+                phut_ket_thuc: Some(end_dt.minute() as f64),
+                tiet_bat_dau: None,
+                tiet_ket_thuc: None,
+                ten_phong_hoc: Some(location),
+                phong_hoc_ten: None,
+                giang_vien: Some(String::new()),
+                phan_loai: Some("LICHHOC".to_string()),
+                buoi_hoc: Some(session_period_label(start_dt).to_string()),
+                thong_tin_chuyen_can: Some(String::new()),
+                extra,
+            });
+        }
+    }
+
+    study_items.sort_by(|a, b| {
+        a.merge_key
+            .cmp(&b.merge_key)
+            .then_with(|| a.start_dt.cmp(&b.start_dt))
+            .then_with(|| a.end_dt.cmp(&b.end_dt))
+    });
+
+    let max_gap = chrono::Duration::minutes(STUDY_MERGE_GAP_MINUTES);
+    let mut merged: Vec<StudyBlock> = Vec::new();
+    for item in study_items {
+        let should_merge = merged.last().is_some_and(|prev| {
+            prev.merge_key == item.merge_key
+                && item.start_dt >= prev.start_dt
+                && item.start_dt.signed_duration_since(prev.end_dt) <= max_gap
+        });
+        if should_merge {
+            let prev = merged.last_mut().unwrap();
+            if item.end_dt > prev.end_dt {
+                prev.end_dt = item.end_dt;
+            }
+            prev.periods.extend(item.periods);
+            if prev.replacement_reason.is_empty() && !item.replacement_reason.is_empty() {
+                prev.replacement_reason = item.replacement_reason;
+            }
+        } else {
+            merged.push(item);
+        }
+    }
+
+    for mut block in merged {
+        block.periods.sort_unstable();
+        block.periods.dedup();
+        let tiet_start = block.periods.first().map(|&p| p as f64);
+        let tiet_end = block.periods.last().map(|&p| p as f64);
+        let section_id_or_name = if !block.section_id.is_empty() {
+            block.section_id.as_str()
+        } else if !block.section_code.is_empty() {
+            block.section_code.as_str()
+        } else {
+            block.course_name.as_str()
+        };
+        let iso = block.start_dt.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let event_id =
+            stable_event_id(&["study", &block.profile_id, section_id_or_name, &iso]);
+
+        let mut extra = HashMap::new();
+        extra.insert(
+            "EDUONE_TYPE".to_string(),
+            serde_json::Value::String("study".to_string()),
+        );
+        if !block.course_code.is_empty() {
+            extra.insert(
+                "COURSE_CODE".to_string(),
+                serde_json::Value::String(block.course_code),
+            );
+        }
+        if !block.section_code.is_empty() {
+            extra.insert(
+                "SECTION_CLASS_CODE".to_string(),
+                serde_json::Value::String(block.section_code),
+            );
+        }
+
+        converted.push(CalendarEvent {
+            id: Some(event_id),
+            ten_hoc_phan: Some(block.course_name),
+            ten_lop_hoc_phan: Some(block.section_name),
+            dang_ky_lop_hoc_phan_ten: None,
+            ngay_hoc: block.start_dt.format("%d/%m/%Y").to_string(),
+            gio_bat_dau: Some(block.start_dt.hour() as f64),
+            phut_bat_dau: Some(block.start_dt.minute() as f64),
+            gio_ket_thuc: Some(block.end_dt.hour() as f64),
+            phut_ket_thuc: Some(block.end_dt.minute() as f64),
+            tiet_bat_dau: tiet_start,
+            tiet_ket_thuc: tiet_end,
+            ten_phong_hoc: Some(block.location),
+            phong_hoc_ten: None,
+            giang_vien: Some(block.lecturers.join(", ")),
+            phan_loai: Some("LICHHOC".to_string()),
+            buoi_hoc: Some(session_period_label(block.start_dt).to_string()),
+            thong_tin_chuyen_can: Some(block.replacement_reason),
+            extra,
+        });
+    }
+
+    normalize_events(converted)
+}
+
+pub async fn fetch_student_profile(
+    session: &mut EduOneSession,
+    base_url: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<Option<String>, ClientError> {
+    if session.access_token.trim().is_empty() {
+        return Err(ClientError::MissingCredentials);
+    }
+    let base = base_url.unwrap_or(API_BASE_URL).trim_end_matches('/');
+    let headers = eduone_headers(Some(session))?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout.unwrap_or(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()?;
+
+    let profile_url = format!("{base}{PROFILE_INFOS_API_PATH}");
+    wait_for_outbound_slot().await;
+    if let Ok(resp) = client.get(&profile_url).send().await {
+        let status = resp.status();
+        if matches!(status.as_u16(), 403 | 429 | 503) {
+            let retry_after_secs = parse_retry_after(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::RateLimited {
+                status: status.as_u16(),
+                retry_after_secs,
+                body,
+            });
+        }
+        if status.is_success() {
+            apply_rotated_tokens(resp.headers(), session);
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(id) = val
+                    .pointer("/data/data/0/id")
+                    .or_else(|| val.pointer("/data/0/id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    session.profile_id = Some(id.to_string());
+                    return Ok(Some(id.to_string()));
+                }
+            }
+        }
+    }
+
+    let me_url = format!("{base}{USERS_ME_API_PATH}");
+    wait_for_outbound_slot().await;
+    if let Ok(resp) = client.get(&me_url).send().await {
+        let status = resp.status();
+        if matches!(status.as_u16(), 403 | 429 | 503) {
+            let retry_after_secs = parse_retry_after(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::RateLimited {
+                status: status.as_u16(),
+                retry_after_secs,
+                body,
+            });
+        }
+        if status.is_success() {
+            apply_rotated_tokens(resp.headers(), session);
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(id) = val
+                    .pointer("/data/id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    session.profile_id = Some(id.to_string());
+                    return Ok(Some(id.to_string()));
+                }
+            }
+        }
+    }
+
+    Ok(session.profile_id.clone())
+}
+
+pub async fn login_with_credentials(
+    username: &str,
+    password: &str,
+    base_url: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<EduOneSession, ClientError> {
+    let clean_user = username.trim();
+    if clean_user.is_empty() || password.is_empty() {
+        return Err(ClientError::MissingCredentials);
+    }
+
+    let base = base_url.unwrap_or(API_BASE_URL).trim_end_matches('/');
+    let url = format!("{base}{LOGIN_API_PATH}");
+    let headers = eduone_headers(None)?;
+
+    wait_for_outbound_slot().await;
+
+    let client = reqwest::Client::builder()
+        .timeout(timeout.unwrap_or(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()?;
+
+    let response = client
+        .post(&url)
+        .json(&LoginRequest {
+            username: clean_user,
+            password,
+        })
+        .send()
+        .await?;
+
+    let status = response.status();
+    if status.as_u16() == 401 {
+        return Err(ClientError::SessionExpired);
+    }
+    if matches!(status.as_u16(), 403 | 429 | 503) {
+        let retry_after_secs = parse_retry_after(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        return Err(ClientError::RateLimited {
+            status: status.as_u16(),
+            retry_after_secs,
+            body,
+        });
+    }
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        return Err(ClientError::HttpStatus(status.as_u16(), text));
+    }
+
+    let envelope: EduOneEnvelope = response.json().await?;
+    if envelope.success == Some(false) {
+        let msg = envelope
+            .message
+            .or_else(|| envelope.error.map(|e| e.to_string()))
+            .unwrap_or_else(|| "login failed".into());
+        return Err(ClientError::ApiError(msg));
+    }
+
+    let data = envelope
+        .data
+        .ok_or_else(|| ClientError::ApiError("EduOne login returned empty data".into()))?;
+    let inner = data.get("data").unwrap_or(&data);
+    let access_token = inner
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ClientError::ApiError("EduOne login did not return access_token".into()))?
+        .to_string();
+    let refresh_token = inner
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut session = EduOneSession {
+        access_token,
+        refresh_token,
+        ..Default::default()
+    };
+    if let Err(err @ ClientError::RateLimited { .. }) =
+        fetch_student_profile(&mut session, base_url, timeout).await
+    {
+        return Err(err);
+    }
+    Ok(session)
+}
+
+pub async fn fetch_calendar(
+    session: &mut EduOneSession,
+    start: NaiveDate,
+    end: NaiveDate,
+    base_url: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<(Vec<CalendarEvent>, bool), ClientError> {
+    if start > end {
+        return Err(ClientError::InvalidDateRange);
+    }
+    if session.access_token.trim().is_empty() {
+        return Err(ClientError::MissingCredentials);
+    }
+
+    let base = base_url.unwrap_or(API_BASE_URL).trim_end_matches('/');
+    let target_url = format!("{base}{CALENDAR_EVENTS_PATH}");
+    let headers = eduone_headers(Some(session))?;
+
+    let mut query: Vec<(&str, String)> = vec![
+        ("from_date", start.format("%Y-%m-%d").to_string()),
+        ("to_date", end.format("%Y-%m-%d").to_string()),
+    ];
+    for event_type in DEFAULT_EVENT_TYPES {
+        query.push(("types", event_type.to_string()));
+    }
+    for pid in &session.student_profile_info_ids {
+        let trimmed = pid.trim();
+        if !trimmed.is_empty() {
+            query.push(("student_profile_info_ids", trimmed.to_string()));
         }
     }
 
@@ -174,51 +906,61 @@ pub async fn fetch_calendar(
 
     let client = reqwest::Client::builder()
         .timeout(timeout.unwrap_or(Duration::from_secs(120)))
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers)
         .build()?;
 
-    let form_params = [("A", encrypted)];
-    let response = client.post(&target_url).form(&form_params).send().await?;
+    let response = client.get(&target_url).query(&query).send().await?;
 
     let status = response.status();
     if status.as_u16() == 401 {
         return Err(ClientError::SessionExpired);
+    }
+    if matches!(status.as_u16(), 403 | 429 | 503) {
+        let retry_after_secs = parse_retry_after(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        return Err(ClientError::RateLimited {
+            status: status.as_u16(),
+            retry_after_secs,
+            body,
+        });
     }
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();
         return Err(ClientError::HttpStatus(status.as_u16(), text));
     }
 
+    let rotated = apply_rotated_tokens(response.headers(), session);
     let body_text = response.text().await?;
-    let api_res: ApiResponse = serde_json::from_str(&body_text)?;
+    let api_res: EduOneEnvelope = serde_json::from_str(&body_text)?;
 
-    if api_res.success != Some(true) {
-        return Err(ClientError::ApiError(
-            api_res.message.unwrap_or_else(|| "unknown error".into()),
-        ));
+    if api_res.success == Some(false) {
+        let msg = api_res
+            .message
+            .or_else(|| api_res.error.map(|e| e.to_string()))
+            .unwrap_or_else(|| "unknown error".into());
+        return Err(ClientError::ApiError(msg));
     }
 
     let data_val = api_res.data.ok_or_else(|| {
-        ClientError::ApiError("Phenikaa API returned an unexpected calendar payload".into())
+        ClientError::ApiError("EduOne API returned an unexpected calendar payload".into())
     })?;
 
-    let events: Vec<CalendarEvent> = if let Some(b_str) = data_val.get("B").and_then(|v| v.as_str())
-    {
-        let decrypted_json = xor_b64_decode(b_str, RESPONSE_KEY)?;
-        serde_json::from_str(&decrypted_json)?
+    let raw_events: Vec<RawEduOneEvent> = if let Some(arr) = data_val.get("data") {
+        serde_json::from_value(arr.clone())?
     } else if data_val.is_array() {
         serde_json::from_value(data_val)?
     } else {
         return Err(ClientError::ApiError(
-            "Phenikaa API returned an unexpected calendar payload".into(),
+            "EduOne API returned an unexpected calendar payload".into(),
         ));
     };
 
-    Ok(normalize_events(events))
+    Ok((convert_eduone_events(raw_events), rotated))
 }
 
 pub async fn export_calendar_files(
-    session: &BootstrapSession,
+    session: &mut EduOneSession,
     start: NaiveDate,
     end: NaiveDate,
     out_dir: &Path,
@@ -226,7 +968,7 @@ pub async fn export_calendar_files(
     calendar_name: &str,
     base_url: Option<&str>,
 ) -> Result<ExportSummary, ClientError> {
-    let events = fetch_calendar(session, start, end, base_url, None).await?;
+    let (events, _rotated) = fetch_calendar(session, start, end, base_url, None).await?;
     if events.is_empty() {
         return Err(ClientError::NoEventsFound);
     }
@@ -266,4 +1008,16 @@ pub async fn export_calendar_files(
         xlsx: Some(xlsx_path.to_string_lossy().to_string()),
         ics: Some(ics_path.to_string_lossy().to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_jitter_ms_handles_zero_and_u64_max() {
+        assert_eq!(compute_jitter_ms(0), 0);
+        let _ = compute_jitter_ms(u64::MAX);
+        assert!(compute_jitter_ms(500) <= 500);
+    }
 }

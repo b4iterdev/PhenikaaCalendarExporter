@@ -104,8 +104,8 @@ mod tests {
         let back = sessions.verify(&token).unwrap();
         assert_eq!(back["sub"], "google:abc");
         let mut tampered = token.clone();
-        tampered.pop();
-        tampered.push('A');
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
         assert!(sessions.verify(&tampered).is_none());
     }
 }

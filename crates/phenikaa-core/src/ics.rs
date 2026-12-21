@@ -117,8 +117,12 @@ pub fn generate_ics(events: &[CalendarEvent], calendar_name: &str) -> String {
             format!("{:x}", hasher.finalize())
         };
 
+        let safe_uid: String = uid
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .collect();
         lines.push("BEGIN:VEVENT".to_string());
-        lines.push(format!("UID:{uid}@phenikaa-calendar"));
+        lines.push(format!("UID:{safe_uid}@phenikaa-calendar"));
         lines.push(format!("DTSTAMP:{stamp}"));
         lines.push(format!("DTSTART;TZID={TIMEZONE}:{}", start.format("%Y%m%dT%H%M%S")));
         lines.push(format!("DTEND;TZID={TIMEZONE}:{}", end.format("%Y%m%dT%H%M%S")));

@@ -18,7 +18,7 @@ The bearer token is short-lived or can be invalidated by another login.
 
 1. Open the portal and sign in again.
 2. Reload `index.aspx#lichhoc` so a fresh authenticated index response enters the cache.
-3. Re-run the command with `--cache-dir`, or regenerate the private authentication source.
+3. Re-run the command with `--browser-login` or `--email` to capture fresh EduOne tokens.
 
 Do not paste the token into an issue or chat transcript.
 

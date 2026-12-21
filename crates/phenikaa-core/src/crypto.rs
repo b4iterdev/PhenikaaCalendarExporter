@@ -1,104 +1,67 @@
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
+use std::collections::HashMap;
 use thiserror::Error;
 
-pub const BOOTSTRAP_KEY: &str = "AzzS";
-pub const RESPONSE_KEY: &str = "AzzSystem";
 pub const TIMEZONE: &str = "Asia/Ho_Chi_Minh";
-pub const PORTAL_BASE_URL: &str = "https://qldtbeta.phenikaa-uni.edu.vn";
-pub const CALENDAR_ACTION: &str = "SV_ThongTin_MH/DSA4BRINKCIpAiAPKSAv";
-pub const CALENDAR_ACTION_KEY: &str = "DSA4BRINKCIpAiAPKSAv";
-pub const CALENDAR_API_PATH: &str = "/sinhvienapi3/api/SV_ThongTin_MH/DSA4BRINKCIpAiAPKSAv";
+pub const PORTAL_BASE_URL: &str = "https://student.eduone.edu.vn";
+pub const API_BASE_URL: &str = "https://eduone.edu.vn";
+pub const API_VERSION_PATH: &str = "/api/v1";
+pub const CLIENT_DOMAIN: &str = "student.eduone.edu.vn";
+pub const PROFILE_TYPE: &str = "student";
 
-static BOOTSTRAP_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"AXYZCLRVN\s*=\s*\(\)\s*=>\s*["']([^"']+)["']"#).unwrap());
+pub const LOGIN_API_PATH: &str = "/api/v1/auth/login";
+pub const CHECK_AUTH_API_PATH: &str = "/api/v1/auth/check-is-authenticated";
+pub const PROFILE_INFOS_API_PATH: &str = "/api/v1/students/student-profile-infos";
+pub const USERS_ME_API_PATH: &str = "/api/v1/users/me";
+pub const CALENDAR_EVENTS_PATH: &str = "/api/v1/student-academics/timetables/calendar-events";
+pub const STUDY_MERGE_GAP_MINUTES: i64 = 15;
 
 #[derive(Error, Debug)]
 pub enum CryptoError {
-    #[error("key must not be empty")]
-    EmptyKey,
-    #[error("invalid character code point {0}")]
-    InvalidChar(u32),
-    #[error("base64 error: {0}")]
-    Base64(#[from] base64::DecodeError),
-    #[error("utf8 error: {0}")]
-    Utf8(#[from] std::string::FromUtf8Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("bootstrap data is invalid: {0}")]
-    InvalidBootstrap(String),
-    #[error("AXYZCLRVN bootstrap blob was not found in the authenticated HTML")]
-    BootstrapMarkerNotFound,
+    #[error("session is invalid: {0}")]
+    InvalidSession(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BootstrapSession {
-    #[serde(rename = "userId")]
-    pub user_id: String,
-    #[serde(rename = "tokenJWT")]
-    pub token_jwt: String,
-    #[serde(rename = "rootPath", default)]
-    pub root_path: Option<String>,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct EduOneSession {
+    #[serde(alias = "accessToken")]
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "refreshToken")]
+    pub refresh_token: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "profileId",
+        alias = "userId",
+        alias = "user_id"
+    )]
+    pub profile_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "studentProfileInfoIds"
+    )]
+    pub student_profile_info_ids: Vec<String>,
     #[serde(flatten)]
-    pub extra: std::collections::HashMap<String, serde_json::Value>,
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
-pub fn xor_b64_encode(text: &str, key: &str) -> Result<String, CryptoError> {
-    if key.is_empty() {
-        return Err(CryptoError::EmptyKey);
+impl EduOneSession {
+    pub fn new(access_token: impl Into<String>) -> Self {
+        Self {
+            access_token: access_token.into(),
+            ..Default::default()
+        }
     }
-    let key_chars: Vec<u32> = key.chars().map(|c| c as u32).collect();
-    let mut encrypted = String::with_capacity(text.len());
-    for (i, c) in text.chars().enumerate() {
-        let k = key_chars[i % key_chars.len()];
-        let xored = (c as u32) ^ k;
-        let ch = char::from_u32(xored).ok_or(CryptoError::InvalidChar(xored))?;
-        encrypted.push(ch);
-    }
-    Ok(B64.encode(encrypted.as_bytes()))
-}
 
-pub fn xor_b64_decode(encoded: &str, key: &str) -> Result<String, CryptoError> {
-    if key.is_empty() {
-        return Err(CryptoError::EmptyKey);
+    pub fn validate(&self) -> Result<(), CryptoError> {
+        if self.access_token.trim().is_empty() {
+            return Err(CryptoError::InvalidSession("missing access_token".into()));
+        }
+        Ok(())
     }
-    let raw = B64.decode(encoded.trim())?;
-    let intermediate = String::from_utf8(raw)?;
-    let key_chars: Vec<u32> = key.chars().map(|c| c as u32).collect();
-    let mut result = String::with_capacity(intermediate.len());
-    for (i, c) in intermediate.chars().enumerate() {
-        let k = key_chars[i % key_chars.len()];
-        let xored = (c as u32) ^ k;
-        let ch = char::from_u32(xored).ok_or(CryptoError::InvalidChar(xored))?;
-        result.push(ch);
-    }
-    Ok(result)
-}
-
-pub fn decode_bootstrap_blob(blob: &str) -> Result<BootstrapSession, CryptoError> {
-    let decoded = xor_b64_decode(blob, BOOTSTRAP_KEY)
-        .map_err(|e| CryptoError::InvalidBootstrap(e.to_string()))?;
-    let val: serde_json::Value = serde_json::from_str(&decoded)
-        .map_err(|e| CryptoError::InvalidBootstrap(e.to_string()))?;
-    if !val.is_object() {
-        return Err(CryptoError::InvalidBootstrap("expected json object".into()));
-    }
-    let session: BootstrapSession = serde_json::from_value(val)
-        .map_err(|e| CryptoError::InvalidBootstrap(e.to_string()))?;
-    if session.user_id.is_empty() || session.token_jwt.is_empty() {
-        return Err(CryptoError::InvalidBootstrap("missing userId or tokenJWT".into()));
-    }
-    Ok(session)
-}
-
-pub fn parse_bootstrap_html(html: &str) -> Result<BootstrapSession, CryptoError> {
-    let caps = BOOTSTRAP_REGEX
-        .captures(html)
-        .ok_or(CryptoError::BootstrapMarkerNotFound)?;
-    let blob = caps.get(1).unwrap().as_str();
-    decode_bootstrap_blob(blob)
 }
 
 #[cfg(test)]
@@ -106,38 +69,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_xor_base64_round_trip_unicode() {
-        let text = r#"{"course": "Xử lý ngôn ngữ tự nhiên"}"#;
-        let key = "DSA4BRINKCIpAiAPKSAv";
-        let encoded = xor_b64_encode(text, key).unwrap();
-        assert_eq!(encoded, "P3EiWzcgOitpeWlSGeG6hGE8wrZzLxHCsD1hWiXhur1pOuG6umMnGCjCgy9yNg==");
-        let decoded = xor_b64_decode(&encoded, key).unwrap();
-        assert_eq!(decoded, text);
-    }
+    fn test_eduone_session_deserializes_snake_and_camel_case() {
+        let snake = r#"{"access_token":"acc-1","refresh_token":"ref-1","profile_id":"prof-1"}"#;
+        let parsed: EduOneSession = serde_json::from_str(snake).unwrap();
+        assert_eq!(parsed.access_token, "acc-1");
+        assert_eq!(parsed.refresh_token.as_deref(), Some("ref-1"));
+        assert_eq!(parsed.profile_id.as_deref(), Some("prof-1"));
 
-    #[test]
-    fn test_bootstrap_blob_and_html() {
-        let session = BootstrapSession {
-            user_id: "student-123".into(),
-            token_jwt: "secret-token".into(),
-            root_path: Some("/congsinhvien".into()),
-            extra: Default::default(),
-        };
-        let json_text = serde_json::to_string(&session).unwrap();
-        let blob = xor_b64_encode(&json_text, BOOTSTRAP_KEY).unwrap();
-
-        let parsed = decode_bootstrap_blob(&blob).unwrap();
-        assert_eq!(parsed.user_id, "student-123");
-        assert_eq!(parsed.token_jwt, "secret-token");
-
-        let html = format!(r#"<script>AXYZCLRVN = () => "{blob}"</script>"#);
-        let html_parsed = parse_bootstrap_html(&html).unwrap();
-        assert_eq!(html_parsed.user_id, "student-123");
-    }
-
-    #[test]
-    fn test_decode_bootstrap_rejects_array() {
-        let blob = xor_b64_encode("[]", BOOTSTRAP_KEY).unwrap();
-        assert!(decode_bootstrap_blob(&blob).is_err());
+        let camel = r#"{"accessToken":"acc-2","refreshToken":"ref-2","profileId":"prof-2"}"#;
+        let parsed_camel: EduOneSession = serde_json::from_str(camel).unwrap();
+        assert_eq!(parsed_camel.access_token, "acc-2");
+        assert_eq!(parsed_camel.refresh_token.as_deref(), Some("ref-2"));
+        assert_eq!(parsed_camel.profile_id.as_deref(), Some("prof-2"));
     }
 }

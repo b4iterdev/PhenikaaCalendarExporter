@@ -18,6 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = ServerConfig::from_env();
+    phenikaa_core::configure_outbound_pacing(config.sync_min_delay_ms, config.sync_jitter_ms);
     config.ensure_dirs()?;
 
     let key = if !config.encryption_key.is_empty() {
@@ -46,19 +47,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sync_engine = Arc::new(SyncEngine::new(
         config.clone(),
         database.clone(),
-        vault.clone(),
+        vault,
         google_service.clone(),
     ));
 
     sync_engine.clone().start_worker();
 
-    let app = create_app(config.clone(), database, sync_engine, google_service, vault);
+    let app = create_app(config.clone(), database, sync_engine, google_service);
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     tracing::info!("Phenikaa calendar server listening on http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("Shutdown signal received, stopping server");
 }

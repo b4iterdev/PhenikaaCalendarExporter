@@ -1,135 +1,110 @@
-# Phenikaa calendar API protocol
+# Phenikaa EduOne calendar API protocol
 
 [Back to the README](../README.md) · [Authentication methods](AUTHENTICATION.md)
 
-This document records the behavior reverse-engineered from the portal's own JavaScript on 26 August 2026. It is an internal API, not a published public contract, so paths, action names and encoding may change.
+This document records the behavior reverse-engineered from the Phenikaa EduOne student portal (`https://student.eduone.edu.vn`) after the migration from the legacy QLDT system. It is an internal API, not a published public contract, so paths and fields may change.
 
 ## Source application
 
-- Portal: `https://qldtbeta.phenikaa-uni.edu.vn/congsinhvien/index.aspx#lichhoc`
-- Calendar module HTML: `/congsinhvien/ApisCongSinhVien/modules/thoikhoabieu/html/lichhoc.html`
-- Calendar JavaScript: `/congsinhvien/ApisCongSinhVien/modules/thoikhoabieu/script/lichgiang.js`
-- API configuration: `/congsinhvien/Config.js`
-- Request implementation: `/congsinhvien/Core/systemroot.js`
-- Encoding helpers: `/congsinhvien/assets/js/crypto-js.js`
+- Student Portal (React + Vite SPA): `https://student.eduone.edu.vn/feat/student/trainings/student-calendar`
+- Sign-in page: `https://student.eduone.edu.vn/sign-in`
+- REST API base: `https://eduone.edu.vn/api/v1`
 
-## Authentication bootstrap
+## Required headers
 
-After a successful Microsoft/Phenikaa login, the authenticated `index.aspx` response contains a function like:
+Every request to `https://eduone.edu.vn/api/v1` includes:
 
-```html
-<script>AXYZCLRVN = () => "BASE64_DATA"</script>
+```text
+Accept: application/json
+Content-Type: application/json
+X-Client-Domain: student.eduone.edu.vn
+X-Profile-Type: student
+Origin: https://student.eduone.edu.vn
+Referer: https://student.eduone.edu.vn/
 ```
 
-The value is decoded by the site's `AD(value, "AzzS")` helper:
+Authenticated requests add:
 
-1. Base64-decode to UTF-8 text.
-2. XOR each JavaScript character with the repeating key `AzzS`.
-3. Parse the result as JSON.
-
-Required fields:
-
-```json
-{
-  "userId": "internal 32-character ID",
-  "tokenJWT": "short-lived bearer token"
-}
+```text
+X-Access-Token: <access_token>
+X-Refresh-Token: <refresh_token>
 ```
 
-The exporter supports three authentication sources:
+## Authentication & token rotation
 
-1. `--cache-dir`: recover the newest authenticated index response from a Chromium `Cache_Data` directory.
-2. `--bootstrap-html`: parse a locally saved authenticated index response.
-3. `--auth-json`: read a private JSON file containing `userId` and `tokenJWT`.
+EduOne supports two sign-in mechanisms:
+
+1. **Email & password**: `POST https://eduone.edu.vn/api/v1/auth/login` with JSON body `{"username": "<email>", "password": "<password>"}`.
+2. **Google Sign-In**: `POST https://eduone.edu.vn/api/v1/auth/login/google` (used interactively in the browser via Google Identity Services).
+
+Both return `data.access_token` and `data.refresh_token` (stored in browser `sessionStorage` and cookies).
+
+### Automatic header refresh
+
+There is no separate `/auth/refresh` endpoint. When `X-Refresh-Token` is sent with an expired `X-Access-Token`, the API may return rotated `X-Access-Token` and `X-Refresh-Token` response headers. Clients update their stored tokens whenever these headers appear.
+
+### Student profile discovery
+
+- `GET /api/v1/students/student-profile-infos` returns active student profiles (`data.data[0].id` matches `event.profile.id`).
+- `GET /api/v1/users/me` returns basic account info (`data.id`).
 
 ## Calendar request
 
 ### Endpoint
 
 ```text
-POST https://qldtbeta.phenikaa-uni.edu.vn/sinhvienapi3/api/SV_ThongTin_MH/DSA4BRINKCIpAiAPKSAv
+GET https://eduone.edu.vn/api/v1/student-academics/timetables/calendar-events?from_date=YYYY-MM-DD&to_date=YYYY-MM-DD&types=study&types=exam&types=experience
 ```
 
-### Headers
-
-```text
-Authorization: Bearer <tokenJWT>
-Content-Type: application/x-www-form-urlencoded; charset=UTF-8
-Accept: application/json
-Origin: https://qldtbeta.phenikaa-uni.edu.vn
-Referer: https://qldtbeta.phenikaa-uni.edu.vn/congsinhvien/index.aspx
-```
-
-### Plain request object
-
-```json
-{
-  "action": "SV_ThongTin_MH/DSA4BRINKCIpAiAPKSAv",
-  "func": "pkg_congthongtin_hssv_thongtin.LayDSLichCaNhan",
-  "iM": "AzzSystem",
-  "strQLSV_NguoiHoc_Id": "<userId>",
-  "strNgayBatDau": "01/08/2026",
-  "strNgayKetThuc": "31/10/2026",
-  "strChucNang_Id": "",
-  "strNguoiThucHien_Id": "<userId>"
-}
-```
-
-Dates are inclusive and use `DD/MM/YYYY`.
-
-### Request encoding
-
-The portal calls `AE(JSON.stringify(payload), actionSuffix)`, where:
-
-```text
-actionSuffix = DSA4BRINKCIpAiAPKSAv
-```
-
-`AE` performs repeating-key XOR over JavaScript characters, UTF-8 encodes the XOR result, and Base64 encodes it. The POST body is form-encoded:
-
-```text
-A=<encoded payload>
-```
-
-This is obfuscation, not cryptographic protection. HTTPS and the bearer token provide transport/authentication security.
+- `from_date` and `to_date` are inclusive ISO dates (`YYYY-MM-DD`). Full academic year ranges (e.g., 12 months) are supported in a single request.
+- `types` is a repeated query parameter (`study`, `exam`, `experience`).
+- `student_profile_info_ids` (optional repeated query parameter) filters specific student profiles when a student has multiple profiles.
 
 ## Calendar response
 
-A successful outer response resembles:
+A successful response has the shape:
 
 ```json
 {
-  "Success": true,
-  "Message": "",
-  "Data": {"B": "BASE64_DATA"}
+  "success": true,
+  "data": {
+    "data": [
+      {
+        "type": "study",
+        "title": "Lý thuyết trò chơi",
+        "start_at": "2026-12-07T02:30:00Z",
+        "end_at": "2026-12-07T03:20:00Z",
+        "location": "A4-303 - Tầng 3 - Tòa A4",
+        "profile": {
+          "id": "<PROFILE_UUID>",
+          "academic_program_name": "..."
+        },
+        "study": {
+          "course": { "id": "...", "code": "...", "name": "Lý thuyết trò chơi" },
+          "section_class_id": "...",
+          "section_class_code": "CSE703082-2-2-26(N01)",
+          "section_class_name": "Lý thuyết trò chơi-2-2-26(N01)",
+          "session_type": "base",
+          "period_session_name": "Tiết 4",
+          "lecturers": ["..."],
+          "replacement_reason": null
+        },
+        "exam": null,
+        "experience": null
+      }
+    ]
+  }
 }
 ```
 
-Decode `Data.B` using repeating-key XOR with `AzzSystem`, then parse JSON. The result is an array of calendar records.
+### Timestamps & period merging
 
-Important fields include:
-
-| Field | Meaning |
-|---|---|
-| `ID` | Unique meeting/event identifier |
-| `NGAYHOC` | Meeting date, `DD/MM/YYYY` |
-| `GIOBATDAU`, `PHUTBATDAU` | Start hour/minute |
-| `GIOKETTHUC`, `PHUTKETTHUC` | End hour/minute |
-| `PHANLOAI` | `LICHHOC` or `LICHTHI` |
-| `TENHOCPHAN` | Course name |
-| `TENLOPHOCPHAN` | Course-section display name; may contain `<br>` |
-| `TENPHONGHOC` / `PHONGHOC_TEN` | Room or online location |
-| `GIANGVIEN` | Lecturer |
-| `TIETBATDAU`, `TIETKETTHUC` | First/last teaching period |
-| `THONGTINCHUYENCAN` | Attendance information, when present |
+- `start_at` and `end_at` are **UTC ISO-8601** strings (`Z`) and are converted to `Asia/Ho_Chi_Minh` (`UTC+7`).
+- `/calendar-events` returns **per-period** `study` items (e.g., `Tiết 4` and `Tiết 5` separated by a 5-minute break). Matching the EduOne frontend, the exporter merges consecutive `study` items with a gap of **≤ 15 minutes** sharing `(profile.id, local_date, section_class_id|code|title, location, sorted lecturers, session_type)` into a single calendar block with combined `start_at..end_at` and `TIETBATDAU..TIETKETTHUC`.
+- `exam` items include `exam.component_title`, `exam.exam_session_name`, `exam.exam_format_name`, `exam.candidate_number`, and `exam.classroom_name`, and are exported with `CATEGORIES:EXAM` and an `Exam: ` summary prefix.
 
 ## Failure behavior
 
-- HTTP `401`: session expired or was invalidated; sign in again.
-- `Success: false`: surface the server's `Message`.
-- Missing `Data.B` is tolerated only if `Data` is already a list.
-- Empty results may mean a genuinely empty range, the wrong date range, or an expired/changed backend contract.
-
-## Current-semester discovery
-
-The API requires explicit dates and does not expose a semester selector in this flow. Use a deliberately broad range that covers the expected semester, such as August through January, then inspect the first and last returned event dates. Do not infer semester boundaries solely from today's date.
+- HTTP `401`: session expired or invalidated; rotate via refresh token or sign in again.
+- `success: false`: surface the server's `message`.
+- Empty results may mean a genuinely empty range or a date range outside the active semester.

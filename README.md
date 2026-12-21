@@ -15,7 +15,7 @@ The project does not store passwords or enter credentials on your behalf. It rea
 ## Requirements
 
 - Python 3.9 or newer.
-- Network access to `qldtbeta.phenikaa-uni.edu.vn`.
+- Network access to `student.eduone.edu.vn` and `eduone.edu.vn`.
 - A currently authenticated Phenikaa portal session.
 - `openpyxl` 3.1.5 for Excel output.
 - Optional `playwright` and Chromium for automated browser login.

@@ -1,4 +1,4 @@
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, FixedOffset, NaiveDate, Utc};
 use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
@@ -7,11 +7,22 @@ pub const DEFAULT_STATE_DIR: &str = "server-state";
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8416;
 pub const DEFAULT_SYNC_INTERVAL_HOURS: f64 = 24.0;
+pub const DEFAULT_SYNC_MIN_DELAY_MS: u64 = 3_000;
+pub const DEFAULT_SYNC_JITTER_MS: u64 = 2_000;
+pub const DEFAULT_SYNC_COOLDOWN_SECS: u64 = 60;
+pub const DEFAULT_SYNC_MAX_QUEUE_SIZE: usize = 500;
+pub const DEFAULT_SYNC_BACKOFF_BASE_SECS: u64 = 60;
+pub const DEFAULT_SYNC_BACKOFF_MAX_SECS: u64 = 900;
+pub const DEFAULT_ONESHOT_RATE_LIMIT_MAX: usize = 10;
+pub const DEFAULT_ONESHOT_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 pub const DEFAULT_RANGE_START_MONTH: u32 = 8;
 pub const DEFAULT_RANGE_START_DAY: u32 = 1;
 
 pub fn academic_year_range(today: Option<NaiveDate>) -> (NaiveDate, NaiveDate) {
-    let now = today.unwrap_or_else(|| chrono::Local::now().date_naive());
+    let now = today.unwrap_or_else(|| {
+        let ict = FixedOffset::east_opt(7 * 3600).expect("valid +07:00 offset");
+        Utc::now().with_timezone(&ict).date_naive()
+    });
     let mut start = NaiveDate::from_ymd_opt(now.year(), DEFAULT_RANGE_START_MONTH, DEFAULT_RANGE_START_DAY).unwrap();
     if now < start {
         start = NaiveDate::from_ymd_opt(now.year() - 1, DEFAULT_RANGE_START_MONTH, DEFAULT_RANGE_START_DAY).unwrap();
@@ -20,13 +31,21 @@ pub fn academic_year_range(today: Option<NaiveDate>) -> (NaiveDate, NaiveDate) {
     (start, end)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub state_dir: PathBuf,
     pub host: String,
     pub port: u16,
     pub base_url: String,
     pub sync_interval_hours: f64,
+    pub sync_min_delay_ms: u64,
+    pub sync_jitter_ms: u64,
+    pub sync_cooldown_secs: u64,
+    pub sync_max_queue_size: usize,
+    pub sync_backoff_base_secs: u64,
+    pub sync_backoff_max_secs: u64,
+    pub oneshot_rate_limit_max: usize,
+    pub oneshot_rate_limit_window_secs: u64,
     pub encryption_key: String,
     pub auth_mode: String,
     pub oidc_issuer: String,
@@ -37,6 +56,48 @@ pub struct ServerConfig {
     pub google_client_secret: String,
     pub google_redirect_uri: String,
     pub trusted_proxies: HashSet<String>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("state_dir", &self.state_dir)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("base_url", &self.base_url)
+            .field("sync_interval_hours", &self.sync_interval_hours)
+            .field("sync_min_delay_ms", &self.sync_min_delay_ms)
+            .field("sync_jitter_ms", &self.sync_jitter_ms)
+            .field("sync_cooldown_secs", &self.sync_cooldown_secs)
+            .field("sync_max_queue_size", &self.sync_max_queue_size)
+            .field("sync_backoff_base_secs", &self.sync_backoff_base_secs)
+            .field("sync_backoff_max_secs", &self.sync_backoff_max_secs)
+            .field("oneshot_rate_limit_max", &self.oneshot_rate_limit_max)
+            .field(
+                "oneshot_rate_limit_window_secs",
+                &self.oneshot_rate_limit_window_secs,
+            )
+            .field(
+                "encryption_key",
+                if self.encryption_key.is_empty() { &"" } else { &"[REDACTED]" },
+            )
+            .field("auth_mode", &self.auth_mode)
+            .field("oidc_issuer", &self.oidc_issuer)
+            .field("oidc_client_id", &self.oidc_client_id)
+            .field(
+                "oidc_client_secret",
+                if self.oidc_client_secret.is_empty() { &"" } else { &"[REDACTED]" },
+            )
+            .field("oidc_redirect_uri", &self.oidc_redirect_uri)
+            .field("google_client_id", &self.google_client_id)
+            .field(
+                "google_client_secret",
+                if self.google_client_secret.is_empty() { &"" } else { &"[REDACTED]" },
+            )
+            .field("google_redirect_uri", &self.google_redirect_uri)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .finish()
+    }
 }
 
 impl Default for ServerConfig {
@@ -60,6 +121,42 @@ impl ServerConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(DEFAULT_SYNC_INTERVAL_HOURS);
+        let sync_min_delay_ms = env::var("PHENIKAA_SYNC_MIN_DELAY_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SYNC_MIN_DELAY_MS);
+        let sync_jitter_ms = env::var("PHENIKAA_SYNC_JITTER_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SYNC_JITTER_MS);
+        let sync_cooldown_secs = env::var("PHENIKAA_SYNC_COOLDOWN_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SYNC_COOLDOWN_SECS);
+        let sync_max_queue_size = env::var("PHENIKAA_SYNC_MAX_QUEUE_SIZE")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_SYNC_MAX_QUEUE_SIZE)
+            .max(1);
+        let sync_backoff_base_secs = env::var("PHENIKAA_SYNC_BACKOFF_BASE_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SYNC_BACKOFF_BASE_SECS);
+        let sync_backoff_max_secs = env::var("PHENIKAA_SYNC_BACKOFF_MAX_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SYNC_BACKOFF_MAX_SECS)
+            .max(sync_backoff_base_secs);
+        let oneshot_rate_limit_max = env::var("PHENIKAA_ONESHOT_RATE_LIMIT_MAX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ONESHOT_RATE_LIMIT_MAX)
+            .max(1);
+        let oneshot_rate_limit_window_secs = env::var("PHENIKAA_ONESHOT_RATE_LIMIT_WINDOW_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_ONESHOT_RATE_LIMIT_WINDOW_SECS)
+            .max(1);
         let encryption_key = env::var("PHENIKAA_SERVER_KEY").unwrap_or_default();
         let auth_mode = env::var("PHENIKAA_SERVER_AUTH").unwrap_or_else(|_| "oidc".to_string());
         let oidc_issuer = env::var("PHENIKAA_OIDC_ISSUER").unwrap_or_default();
@@ -84,6 +181,14 @@ impl ServerConfig {
             port,
             base_url,
             sync_interval_hours,
+            sync_min_delay_ms,
+            sync_jitter_ms,
+            sync_cooldown_secs,
+            sync_max_queue_size,
+            sync_backoff_base_secs,
+            sync_backoff_max_secs,
+            oneshot_rate_limit_max,
+            oneshot_rate_limit_window_secs,
             encryption_key,
             auth_mode,
             oidc_issuer,
@@ -119,5 +224,21 @@ impl ServerConfig {
         !self.google_client_id.is_empty()
             && !self.google_client_secret.is_empty()
             && !self.google_redirect_uri.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_queue_pacing_config() {
+        let cfg = ServerConfig::from_env();
+        assert_eq!(cfg.sync_min_delay_ms, DEFAULT_SYNC_MIN_DELAY_MS);
+        assert_eq!(cfg.sync_jitter_ms, DEFAULT_SYNC_JITTER_MS);
+        assert_eq!(cfg.sync_cooldown_secs, DEFAULT_SYNC_COOLDOWN_SECS);
+        assert_eq!(cfg.sync_max_queue_size, DEFAULT_SYNC_MAX_QUEUE_SIZE);
+        assert_eq!(cfg.sync_backoff_base_secs, DEFAULT_SYNC_BACKOFF_BASE_SECS);
+        assert_eq!(cfg.sync_backoff_max_secs, DEFAULT_SYNC_BACKOFF_MAX_SECS);
     }
 }
