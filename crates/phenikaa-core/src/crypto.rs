@@ -11,6 +11,7 @@ pub const PROFILE_TYPE: &str = "student";
 
 pub const LOGIN_API_PATH: &str = "/api/v1/auth/login";
 pub const CHECK_AUTH_API_PATH: &str = "/api/v1/auth/check-is-authenticated";
+pub const GENERATE_STUDENT_TOKEN_API_PATH: &str = "/api/v1/auth/generate-student-token";
 pub const PROFILE_INFOS_API_PATH: &str = "/api/v1/students/student-profile-infos";
 pub const USERS_ME_API_PATH: &str = "/api/v1/users/me";
 pub const CALENDAR_EVENTS_PATH: &str = "/api/v1/student-academics/timetables/calendar-events";

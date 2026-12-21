@@ -1,7 +1,7 @@
 use crate::crypto::{
     EduOneSession, API_BASE_URL, CALENDAR_EVENTS_PATH, CHECK_AUTH_API_PATH, CLIENT_DOMAIN,
-    LOGIN_API_PATH, PORTAL_BASE_URL, PROFILE_INFOS_API_PATH, PROFILE_TYPE, STUDY_MERGE_GAP_MINUTES,
-    USERS_ME_API_PATH,
+    GENERATE_STUDENT_TOKEN_API_PATH, LOGIN_API_PATH, PORTAL_BASE_URL, PROFILE_INFOS_API_PATH,
+    PROFILE_TYPE, STUDY_MERGE_GAP_MINUTES, USERS_ME_API_PATH,
 };
 use crate::ics::write_ics;
 use crate::models::{clean_html_breaks, normalize_events, CalendarEvent, ExportSummary};
@@ -197,6 +197,11 @@ struct EduOneEnvelope {
 struct LoginRequest<'a> {
     username: &'a str,
     password: &'a str,
+}
+
+#[derive(Serialize)]
+struct GenerateStudentTokenRequest<'a> {
+    student_profile_info_id: &'a str,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -702,7 +707,26 @@ pub fn convert_eduone_events(raw_events: Vec<RawEduOneEvent>) -> Vec<CalendarEve
     normalize_events(converted)
 }
 
-pub async fn fetch_student_profile(
+fn extract_student_profile_id(val: &serde_json::Value) -> Option<String> {
+    let arr = val
+        .pointer("/data/data")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.pointer("/data").and_then(|v| v.as_array()))?;
+    let active = arr.iter().find(|item| {
+        item.get("status")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("active"))
+    });
+    active
+        .or_else(|| arr.first())?
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+async fn fetch_student_profile_info_id(
     session: &mut EduOneSession,
     base_url: Option<&str>,
     timeout: Option<Duration>,
@@ -734,19 +758,31 @@ pub async fn fetch_student_profile(
         if status.is_success() {
             apply_rotated_tokens(resp.headers(), session);
             if let Ok(val) = resp.json::<serde_json::Value>().await {
-                if let Some(id) = val
-                    .pointer("/data/data/0/id")
-                    .or_else(|| val.pointer("/data/0/id"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    session.profile_id = Some(id.to_string());
-                    return Ok(Some(id.to_string()));
+                if let Some(id) = extract_student_profile_id(&val) {
+                    session.profile_id = Some(id.clone());
+                    return Ok(Some(id));
                 }
             }
         }
     }
+    Ok(None)
+}
+
+async fn fetch_users_me_id(
+    session: &mut EduOneSession,
+    base_url: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<Option<String>, ClientError> {
+    if session.access_token.trim().is_empty() {
+        return Err(ClientError::MissingCredentials);
+    }
+    let base = base_url.unwrap_or(API_BASE_URL).trim_end_matches('/');
+    let headers = eduone_headers(Some(session))?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout.unwrap_or(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()?;
 
     let me_url = format!("{base}{USERS_ME_API_PATH}");
     wait_for_outbound_slot().await;
@@ -776,8 +812,113 @@ pub async fn fetch_student_profile(
             }
         }
     }
+    Ok(None)
+}
 
+pub async fn fetch_student_profile(
+    session: &mut EduOneSession,
+    base_url: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<Option<String>, ClientError> {
+    if let Some(id) = fetch_student_profile_info_id(session, base_url, timeout).await? {
+        return Ok(Some(id));
+    }
+    if let Some(id) = fetch_users_me_id(session, base_url, timeout).await? {
+        return Ok(Some(id));
+    }
     Ok(session.profile_id.clone())
+}
+
+pub async fn ensure_student_token(
+    session: &mut EduOneSession,
+    base_url: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<bool, ClientError> {
+    if let Some(profile_id) = fetch_student_profile_info_id(session, base_url, timeout).await? {
+        return generate_student_token(session, &profile_id, base_url, timeout).await;
+    }
+    let _ = fetch_users_me_id(session, base_url, timeout).await?;
+    Ok(false)
+}
+
+pub async fn generate_student_token(
+    session: &mut EduOneSession,
+    student_profile_info_id: &str,
+    base_url: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<bool, ClientError> {
+    if session.access_token.trim().is_empty() {
+        return Err(ClientError::MissingCredentials);
+    }
+    let profile_id = student_profile_info_id.trim();
+    if profile_id.is_empty() {
+        return Ok(false);
+    }
+
+    let base = base_url.unwrap_or(API_BASE_URL).trim_end_matches('/');
+    let url = format!("{base}{GENERATE_STUDENT_TOKEN_API_PATH}");
+    let headers = eduone_headers(Some(session))?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout.unwrap_or(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()?;
+
+    wait_for_outbound_slot().await;
+    let resp = client
+        .post(&url)
+        .json(&GenerateStudentTokenRequest {
+            student_profile_info_id: profile_id,
+        })
+        .send()
+        .await?;
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        return Err(ClientError::SessionExpired);
+    }
+    if matches!(status.as_u16(), 403 | 429 | 503) {
+        let retry_after_secs = parse_retry_after(resp.headers());
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ClientError::RateLimited {
+            status: status.as_u16(),
+            retry_after_secs,
+            body,
+        });
+    }
+    if !status.is_success() {
+        return Ok(false);
+    }
+
+    apply_rotated_tokens(resp.headers(), session);
+    let Ok(envelope) = resp.json::<EduOneEnvelope>().await else {
+        return Ok(false);
+    };
+    if envelope.success == Some(false) {
+        return Ok(false);
+    }
+    let Some(data) = envelope.data else {
+        return Ok(false);
+    };
+    let inner = data.get("data").unwrap_or(&data);
+    let Some(access_token) = inner
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    session.access_token = access_token.to_string();
+    if let Some(refresh_token) = inner
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        session.refresh_token = Some(refresh_token.to_string());
+    }
+    session.profile_id = Some(profile_id.to_string());
+    Ok(true)
 }
 
 pub async fn login_with_credentials(
@@ -862,10 +1003,11 @@ pub async fn login_with_credentials(
         refresh_token,
         ..Default::default()
     };
-    if let Err(err @ ClientError::RateLimited { .. }) =
-        fetch_student_profile(&mut session, base_url, timeout).await
-    {
-        return Err(err);
+    match ensure_student_token(&mut session, base_url, timeout).await {
+        Ok(_) => {}
+        Err(err @ ClientError::RateLimited { .. })
+        | Err(err @ ClientError::SessionExpired) => return Err(err),
+        Err(_) => {}
     }
     Ok(session)
 }

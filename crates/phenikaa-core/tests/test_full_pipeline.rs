@@ -207,6 +207,79 @@ async fn test_fetch_merges_periods_rotates_tokens_and_exports() {
 }
 
 #[tokio::test]
+async fn test_login_with_credentials_exchanges_for_student_token() {
+    phenikaa_core::configure_outbound_pacing(0, 0);
+    let server = MockServer::start();
+
+    let login_mock = server.mock(|when, then| {
+        when.method(POST)
+            .path(LOGIN_API_PATH)
+            .header("x-client-domain", CLIENT_DOMAIN);
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .json_body(serde_json::json!({
+                "success": true,
+                "data": {
+                    "access_token": "user-tok-1",
+                    "refresh_token": "user-ref-1"
+                }
+            }));
+    });
+
+    let profile_mock = server.mock(|when, then| {
+        when.method(GET)
+            .path(PROFILE_INFOS_API_PATH)
+            .header("x-access-token", "user-tok-1");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .json_body(serde_json::json!({
+                "success": true,
+                "data": {
+                    "data": [
+                        { "id": "inactive-prof", "status": "inactive" },
+                        { "id": "active-prof-uuid", "status": "active" }
+                    ]
+                }
+            }));
+    });
+
+    let student_token_mock = server.mock(|when, then| {
+        when.method(POST)
+            .path(phenikaa_core::GENERATE_STUDENT_TOKEN_API_PATH)
+            .header("x-access-token", "user-tok-1")
+            .header("x-refresh-token", "user-ref-1")
+            .json_body(serde_json::json!({
+                "student_profile_info_id": "active-prof-uuid"
+            }));
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .json_body(serde_json::json!({
+                "success": true,
+                "data": {
+                    "access_token": "student-tok-1",
+                    "refresh_token": "student-ref-1"
+                }
+            }));
+    });
+
+    let session = login_with_credentials(
+        "student@phenikaa-uni.edu.vn",
+        "secret",
+        Some(&server.base_url()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    login_mock.assert_hits(1);
+    profile_mock.assert_hits(1);
+    student_token_mock.assert_hits(1);
+    assert_eq!(session.access_token, "student-tok-1");
+    assert_eq!(session.refresh_token.as_deref(), Some("student-ref-1"));
+    assert_eq!(session.profile_id.as_deref(), Some("active-prof-uuid"));
+}
+
+#[tokio::test]
 async fn test_login_with_credentials_fetches_tokens_and_profile() {
     let server = MockServer::start();
 
