@@ -732,7 +732,8 @@ impl Database {
                 token_type = excluded.token_type,
                 scope = excluded.scope,
                 expires_at = excluded.expires_at,
-                updated_at = excluded.updated_at"#,
+                updated_at = excluded.updated_at,
+                last_error = NULL"#,
         )
         .bind(session_id)
         .bind(access_token_encrypted)

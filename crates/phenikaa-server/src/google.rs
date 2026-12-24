@@ -173,6 +173,86 @@ pub fn authorization_url(config: &GoogleOAuthConfig, state: &str) -> String {
     url.to_string()
 }
 
+pub fn has_calendar_scope(scope: &str) -> bool {
+    scope.split_whitespace().any(|tok| tok == APP_CREATED_SCOPE)
+}
+
+#[derive(Clone, Debug)]
+pub struct GrantTokens {
+    pub access_token_encrypted: String,
+    pub refresh_token_encrypted: String,
+    pub scope: String,
+    pub expires_at: String,
+}
+
+pub fn extract_grant_tokens(vault: &TokenVault, credentials_encrypted: &str) -> Option<GrantTokens> {
+    let raw = vault.decrypt(credentials_encrypted).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let access_enc = val.get("access_token_encrypted")?.as_str()?.trim();
+    if access_enc.is_empty() {
+        return None;
+    }
+    let access_plain = vault.decrypt(access_enc).ok()?;
+    if access_plain.trim().is_empty() {
+        return None;
+    }
+    let refresh_enc = val
+        .get("refresh_token_encrypted")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && vault.decrypt(s).is_ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| vault.encrypt(""));
+    let scope = val
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let expires_at = val
+        .get("expires_at")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    Some(GrantTokens {
+        access_token_encrypted: access_enc.to_string(),
+        refresh_token_encrypted: refresh_enc,
+        scope,
+        expires_at,
+    })
+}
+
+pub async fn link_google_grant_to_session(
+    database: &Database,
+    vault: &TokenVault,
+    owner_user_id: i64,
+    session_id: &str,
+) -> Result<bool, GoogleError> {
+    let Some(grant) = database.get_google_user_grant(owner_user_id).await? else {
+        return Ok(false);
+    };
+    if grant.sync_enabled == 0 {
+        return Ok(false);
+    }
+    let Some(tokens) = extract_grant_tokens(vault, &grant.credentials_encrypted) else {
+        return Ok(false);
+    };
+    if !has_calendar_scope(&tokens.scope) {
+        return Ok(false);
+    }
+    database
+        .upsert_google_connection(
+            session_id,
+            &tokens.access_token_encrypted,
+            &tokens.refresh_token_encrypted,
+            "Bearer",
+            &tokens.scope,
+            &tokens.expires_at,
+        )
+        .await?;
+    Ok(true)
+}
+
 pub fn source_key(event: &CalendarEvent) -> String {
     let id_str = clean_html_breaks(event.id.as_deref());
     let ngay_hoc = event.ngay_hoc.clone();
@@ -312,6 +392,33 @@ impl GoogleCalendarService {
         Ok(())
     }
 
+    pub async fn revoke_user_grant(&self, owner_user_id: i64) -> Result<(), GoogleError> {
+        if let Some(grant) = self.database.get_google_user_grant(owner_user_id).await? {
+            if let Some(tokens) = extract_grant_tokens(&self.vault, &grant.credentials_encrypted) {
+                let token_to_revoke = self
+                    .vault
+                    .decrypt(&tokens.refresh_token_encrypted)
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        self.vault
+                            .decrypt(&tokens.access_token_encrypted)
+                            .ok()
+                            .filter(|t| !t.trim().is_empty())
+                    });
+                if let Some(tok) = token_to_revoke {
+                    let _ = self
+                        .client
+                        .post(REVOKE_URL)
+                        .form(&[("token", tok.as_str())])
+                        .send()
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn hide_or_delete_calendar(
         &self,
         session_id: &str,
@@ -417,6 +524,11 @@ impl GoogleCalendarService {
 
         // Refresh token
         let refresh_token = self.vault.decrypt(&conn.refresh_token_encrypted)?;
+        if refresh_token.trim().is_empty() {
+            return Err(GoogleError::Api(
+                "missing refresh token; please reconnect Google Calendar".into(),
+            ));
+        }
         let params: [(&str, &str); 4] = [
             ("client_id", self.config.client_id.as_str()),
             ("client_secret", self.config.client_secret.as_str()),

@@ -584,3 +584,162 @@ async fn test_upsert_test_event_dec_1_midnight_to_everyone_idempotently() {
     assert_eq!(second.updated, 1);
     mock_put.assert_hits(1);
 }
+
+#[test]
+fn test_has_calendar_scope_exact_token_match() {
+    use phenikaa_server::google::{has_calendar_scope, APP_CREATED_SCOPE};
+    assert!(has_calendar_scope(APP_CREATED_SCOPE));
+    assert!(has_calendar_scope(&format!("openid email profile {APP_CREATED_SCOPE}")));
+    assert!(!has_calendar_scope("openid email profile"));
+    assert!(!has_calendar_scope(""));
+    assert!(!has_calendar_scope(&format!("{APP_CREATED_SCOPE}.evil")));
+    assert!(!has_calendar_scope(&format!("prefix.{APP_CREATED_SCOPE}")));
+}
+
+#[tokio::test]
+async fn test_link_google_grant_to_session_links_when_enabled_and_scoped() {
+    use phenikaa_server::google::{link_google_grant_to_session, APP_CREATED_SCOPE};
+
+    let temp = tempdir().unwrap();
+    let db = Database::connect(temp.path().join("grant_link.db")).await.unwrap();
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+
+    let user = db.get_or_create_user("google:sub-1", "Student").await.unwrap();
+    db.create_session("sess-link-1", user.id, "HK1", None, None, 24.0)
+        .await
+        .unwrap();
+
+    let creds = serde_json::json!({
+        "access_token_encrypted": vault.encrypt("grant-access-1"),
+        "refresh_token_encrypted": vault.encrypt("grant-refresh-1"),
+        "has_refresh": true,
+        "scope": format!("openid email profile {APP_CREATED_SCOPE}"),
+        "expires_at": "2099-01-01T00:00:00Z",
+    });
+    db.save_google_user_grant(user.id, "sub-1", "student@example.com", &vault.encrypt(&creds.to_string()))
+        .await
+        .unwrap();
+
+    let linked = link_google_grant_to_session(&db, &vault, user.id, "sess-link-1")
+        .await
+        .unwrap();
+    assert!(linked);
+
+    let conn = db.get_google_connection("sess-link-1").await.unwrap().expect("linked connection");
+    assert_eq!(vault.decrypt(&conn.access_token_encrypted).unwrap(), "grant-access-1");
+    assert_eq!(vault.decrypt(&conn.refresh_token_encrypted).unwrap(), "grant-refresh-1");
+    assert_eq!(conn.last_error, None);
+}
+
+#[tokio::test]
+async fn test_link_google_grant_to_session_skips_when_disabled_or_missing_scope() {
+    use phenikaa_server::google::{link_google_grant_to_session, APP_CREATED_SCOPE};
+
+    let temp = tempdir().unwrap();
+    let db = Database::connect(temp.path().join("grant_skip.db")).await.unwrap();
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+
+    // Case 1: sync_enabled = 0
+    let u1 = db.get_or_create_user("google:sub-dis", "Disabled").await.unwrap();
+    db.create_session("sess-dis", u1.id, "HK1", None, None, 24.0).await.unwrap();
+    let creds1 = serde_json::json!({
+        "access_token_encrypted": vault.encrypt("at-1"),
+        "refresh_token_encrypted": vault.encrypt("rt-1"),
+        "scope": format!("openid email {APP_CREATED_SCOPE}"),
+        "expires_at": "2099-01-01T00:00:00Z",
+    });
+    db.save_google_user_grant(u1.id, "sub-dis", "a@example.com", &vault.encrypt(&creds1.to_string()))
+        .await
+        .unwrap();
+    db.set_google_user_sync(u1.id, false).await.unwrap();
+
+    assert!(!link_google_grant_to_session(&db, &vault, u1.id, "sess-dis").await.unwrap());
+    assert!(db.get_google_connection("sess-dis").await.unwrap().is_none());
+
+    // Case 2: missing calendar scope
+    let u2 = db.get_or_create_user("google:sub-noscope", "NoScope").await.unwrap();
+    db.create_session("sess-noscope", u2.id, "HK1", None, None, 24.0).await.unwrap();
+    let creds2 = serde_json::json!({
+        "access_token_encrypted": vault.encrypt("at-2"),
+        "refresh_token_encrypted": vault.encrypt("rt-2"),
+        "scope": "openid email profile",
+        "expires_at": "2099-01-01T00:00:00Z",
+    });
+    db.save_google_user_grant(u2.id, "sub-noscope", "b@example.com", &vault.encrypt(&creds2.to_string()))
+        .await
+        .unwrap();
+
+    assert!(!link_google_grant_to_session(&db, &vault, u2.id, "sess-noscope").await.unwrap());
+    assert!(db.get_google_connection("sess-noscope").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_upsert_google_connection_clears_last_error_and_preserves_calendar_id() {
+    let temp = tempdir().unwrap();
+    let db = Database::connect(temp.path().join("upsert_clear.db")).await.unwrap();
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+
+    let u = db.get_or_create_user("google:sub-err", "Err").await.unwrap();
+    db.create_session("sess-err", u.id, "HK1", None, None, 24.0).await.unwrap();
+    db.upsert_google_connection(
+        "sess-err",
+        &vault.encrypt("at-old"),
+        &vault.encrypt("rt-old"),
+        "Bearer",
+        "https://www.googleapis.com/auth/calendar.app.created",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    db.set_google_calendar_id("sess-err", "cal-existing-123").await.unwrap();
+    db.set_google_connection_error("sess-err", Some("token expired")).await.unwrap();
+
+    db.upsert_google_connection(
+        "sess-err",
+        &vault.encrypt("at-new"),
+        &vault.encrypt("rt-new"),
+        "Bearer",
+        "https://www.googleapis.com/auth/calendar.app.created",
+        "2099-02-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+
+    let conn = db.get_google_connection("sess-err").await.unwrap().unwrap();
+    assert_eq!(conn.calendar_id.as_deref(), Some("cal-existing-123"));
+    assert_eq!(conn.last_error, None);
+    assert_eq!(vault.decrypt(&conn.access_token_encrypted).unwrap(), "at-new");
+}
+
+#[tokio::test]
+async fn test_get_valid_access_token_rejects_empty_refresh_token() {
+    let temp = tempdir().unwrap();
+    let db = Database::connect(temp.path().join("empty_rt.db")).await.unwrap();
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+
+    let u = db.get_or_create_user("google:sub-rt", "RT").await.unwrap();
+    db.create_session("sess-rt", u.id, "HK1", None, None, 24.0).await.unwrap();
+    db.upsert_google_connection(
+        "sess-rt",
+        &vault.encrypt("at-expired"),
+        &vault.encrypt(""),
+        "Bearer",
+        "https://www.googleapis.com/auth/calendar.app.created",
+        "2000-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    let conn = db.get_google_connection("sess-rt").await.unwrap().unwrap();
+
+    let cfg = GoogleOAuthConfig {
+        client_id: "cid".into(),
+        client_secret: "csec".into(),
+        redirect_uri: "http://localhost/cb".into(),
+    };
+    let google = GoogleCalendarService::new(cfg, db, vault);
+    let err = google.get_valid_access_token("sess-rt", &conn).await.unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("refresh token"),
+        "unexpected error: {err}"
+    );
+}
