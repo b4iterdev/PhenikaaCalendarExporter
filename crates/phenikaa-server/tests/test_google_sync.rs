@@ -743,3 +743,39 @@ async fn test_get_valid_access_token_rejects_empty_refresh_token() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn test_update_google_access_token_if_matching_does_not_resurrect_disconnected_session() {
+    let temp = tempdir().unwrap();
+    let db = Database::connect(temp.path().join("no_resurrect.db")).await.unwrap();
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+
+    let u = db.get_or_create_user("google:sub-race", "Race").await.unwrap();
+    db.create_session("sess-race", u.id, "HK1", None, None, 24.0).await.unwrap();
+    let rt_enc = vault.encrypt("rt-race-1");
+    db.upsert_google_connection(
+        "sess-race",
+        &vault.encrypt("at-old"),
+        &rt_enc,
+        "Bearer",
+        "https://www.googleapis.com/auth/calendar.app.created",
+        "2000-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+
+    // Disconnect deletes the row while a refresh is in flight
+    db.delete_google_connection("sess-race").await.unwrap();
+
+    let updated = db
+        .update_google_access_token_if_matching(
+            "sess-race",
+            &rt_enc,
+            &vault.encrypt("at-refreshed"),
+            "2099-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+    assert!(!updated);
+    assert!(db.get_google_connection("sess-race").await.unwrap().is_none());
+}

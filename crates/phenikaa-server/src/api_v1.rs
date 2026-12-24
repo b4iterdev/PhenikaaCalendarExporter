@@ -902,7 +902,13 @@ pub async fn google_disconnect_handler(
     match res {
         Ok(()) => {
             if let Err(err) = state.database.set_google_user_sync(owner_id, false).await {
-                tracing::warn!("failed to disable google_user_sync for user {owner_id}: {err}");
+                tracing::error!("failed to disable google_user_sync for user {owner_id}: {err}");
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "Internal server error.",
+                )
+                .into_response();
             }
             ok_resp(serde_json::json!({
                 "disconnected": true,

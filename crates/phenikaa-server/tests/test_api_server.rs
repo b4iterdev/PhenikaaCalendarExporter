@@ -1924,3 +1924,80 @@ async fn test_delete_account_with_zero_sessions_cleans_up_google_grant() {
     assert!(database.find_user(&user.oidc_sub).await.unwrap().is_none());
     assert!(database.get_google_user_grant(user.id).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_delete_account_revokes_user_grant_even_when_session_has_no_google_connection() {
+    let server = httpmock::MockServer::start();
+    let revoke_mock = server.mock(|when, then| {
+        when.method(httpmock::Method::POST)
+            .path("/revoke")
+            .body_contains("token=google-login-rt");
+        then.status(200);
+    });
+
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "google".to_string();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost/auth/google/callback".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let gcfg = phenikaa_server::GoogleOAuthConfig {
+        client_id: "cid".into(),
+        client_secret: "csec".into(),
+        redirect_uri: "http://localhost/auth/google/callback".into(),
+    };
+    let gservice = phenikaa_server::GoogleCalendarService::new(gcfg, database.clone(), vault.clone())
+        .with_revoke_url(format!("{}/revoke", server.base_url()));
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault.clone(),
+        Some(gservice.clone()),
+    ));
+    let app = create_app(config.clone(), database.clone(), sync_engine, Some(gservice));
+
+    // User signed in with Google (opted out of calendar scope -> has grant, no google_connection)
+    let user = seed_google_user(
+        &database,
+        &vault,
+        "gsub-del-sess",
+        "delsess@example.com",
+        "Session No Conn",
+        "openid email profile",
+    )
+    .await;
+    database
+        .create_session("sess-no-gconn", user.id, "HK1", None, None, 24.0)
+        .await
+        .unwrap();
+    let cookie_hdr = mint_google_session_cookie(
+        &config.state_dir,
+        &user.oidc_sub,
+        "gsub-del-sess",
+        &user.display_name,
+    );
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/account/delete")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("confirmation=DELETE"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    revoke_mock.assert_hits(1);
+    assert!(database.find_user(&user.oidc_sub).await.unwrap().is_none());
+}

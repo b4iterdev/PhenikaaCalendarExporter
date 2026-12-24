@@ -348,6 +348,7 @@ pub struct GoogleCalendarService {
     pub vault: TokenVault,
     pub client: reqwest::Client,
     pub calendars_base_url: String,
+    pub revoke_url: String,
 }
 
 impl GoogleCalendarService {
@@ -363,6 +364,7 @@ impl GoogleCalendarService {
             vault,
             client,
             calendars_base_url: CALENDARS_URL.to_string(),
+            revoke_url: REVOKE_URL.to_string(),
         }
     }
 
@@ -382,7 +384,7 @@ impl GoogleCalendarService {
             if let Some(tok) = token_to_revoke {
                 let _ = self
                     .client
-                    .post(REVOKE_URL)
+                    .post(&self.revoke_url)
                     .form(&[("token", tok.as_str())])
                     .send()
                     .await;
@@ -409,7 +411,7 @@ impl GoogleCalendarService {
                 if let Some(tok) = token_to_revoke {
                     let _ = self
                         .client
-                        .post(REVOKE_URL)
+                        .post(&self.revoke_url)
                         .form(&[("token", tok.as_str())])
                         .send()
                         .await;
@@ -452,6 +454,11 @@ impl GoogleCalendarService {
 
     pub fn with_calendars_url(mut self, url: String) -> Self {
         self.calendars_base_url = url;
+        self
+    }
+
+    pub fn with_revoke_url(mut self, url: String) -> Self {
+        self.revoke_url = url;
         self
     }
 
@@ -557,12 +564,10 @@ impl GoogleCalendarService {
 
         let access_enc = self.vault.encrypt(new_access);
         self.database
-            .upsert_google_connection(
+            .update_google_access_token_if_matching(
                 session_id,
-                &access_enc,
                 &conn.refresh_token_encrypted,
-                "Bearer",
-                &conn.scope,
+                &access_enc,
                 &expires_at,
             )
             .await?;

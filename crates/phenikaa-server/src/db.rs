@@ -453,20 +453,40 @@ impl Database {
         email: &str,
         credentials_encrypted: &str,
     ) -> Result<(), DbError> {
+        self.save_google_user_grant_with_sync(
+            user_id,
+            google_sub,
+            email,
+            credentials_encrypted,
+            true,
+        )
+        .await
+    }
+
+    pub async fn save_google_user_grant_with_sync(
+        &self,
+        user_id: i64,
+        google_sub: &str,
+        email: &str,
+        credentials_encrypted: &str,
+        sync_enabled: bool,
+    ) -> Result<(), DbError> {
+        let sync_flag: i64 = if sync_enabled { 1 } else { 0 };
         sqlx::query(
             r#"INSERT INTO google_user_grants (user_id, google_sub, email, credentials_encrypted, sync_enabled)
-               VALUES (?, ?, ?, ?, 1)
+               VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(user_id) DO UPDATE SET
                  google_sub = excluded.google_sub,
                  email = excluded.email,
                  credentials_encrypted = excluded.credentials_encrypted,
-                 sync_enabled = 1,
+                 sync_enabled = excluded.sync_enabled,
                  last_error = NULL"#,
         )
         .bind(user_id)
         .bind(google_sub)
         .bind(email)
         .bind(credentials_encrypted)
+        .bind(sync_flag)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -746,6 +766,29 @@ impl Database {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn update_google_access_token_if_matching(
+        &self,
+        session_id: &str,
+        expected_refresh_token_encrypted: &str,
+        new_access_token_encrypted: &str,
+        new_expires_at: &str,
+    ) -> Result<bool, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"UPDATE google_connections
+               SET access_token_encrypted = ?, expires_at = ?, updated_at = ?
+               WHERE session_id = ? AND refresh_token_encrypted = ?"#,
+        )
+        .bind(new_access_token_encrypted)
+        .bind(new_expires_at)
+        .bind(&now)
+        .bind(session_id)
+        .bind(expected_refresh_token_encrypted)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn delete_google_connection(&self, session_id: &str) -> Result<(), DbError> {

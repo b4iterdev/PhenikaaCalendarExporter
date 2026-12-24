@@ -482,15 +482,31 @@ pub(crate) async fn persist_google_login_grant(
     scope: &str,
     expires_at: &str,
 ) -> Result<(), String> {
+    let prior_grant = database
+        .get_google_user_grant(user_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let prior_tokens = prior_grant
+        .as_ref()
+        .and_then(|g| extract_grant_tokens(vault, &g.credentials_encrypted));
+    let prior_grant_refresh_enc = prior_tokens
+        .as_ref()
+        .map(|t| t.refresh_token_encrypted.clone());
+
     let refresh_enc = if refresh.trim().is_empty() {
-        database
-            .get_google_user_grant(user_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|g| extract_grant_tokens(vault, &g.credentials_encrypted))
-            .map(|t| t.refresh_token_encrypted)
-            .unwrap_or_else(|| vault.encrypt(""))
+        let can_preserve = prior_grant
+            .as_ref()
+            .is_some_and(|g| g.sync_enabled != 0)
+            && prior_tokens
+                .as_ref()
+                .is_some_and(|t| has_calendar_scope(&t.scope));
+        if can_preserve {
+            prior_grant_refresh_enc
+                .clone()
+                .unwrap_or_else(|| vault.encrypt(""))
+        } else {
+            vault.encrypt("")
+        }
     } else {
         vault.encrypt(refresh)
     };
@@ -499,6 +515,7 @@ pub(crate) async fn persist_google_login_grant(
         .ok()
         .is_some_and(|t| !t.trim().is_empty());
 
+    let calendar_granted = has_calendar_scope(scope);
     let stored = json!({
         "access_token_encrypted": vault.encrypt(access),
         "refresh_token_encrypted": refresh_enc,
@@ -507,30 +524,41 @@ pub(crate) async fn persist_google_login_grant(
         "expires_at": expires_at,
     });
     database
-        .save_google_user_grant(
+        .save_google_user_grant_with_sync(
             user_id,
             google_sub,
             email,
             &vault.encrypt(&stored.to_string()),
+            calendar_granted,
         )
         .await
         .map_err(|e| e.to_string())?;
 
-    if has_calendar_scope(scope) {
+    if calendar_granted {
         if let Ok(sessions) = database.list_sessions_by_owner(user_id).await {
             for s in sessions {
-                if let Err(err) =
-                    link_google_grant_to_session(database, vault, user_id, &s.id).await
-                {
-                    tracing::warn!(
-                        "failed to auto-link Google Calendar for session {}: {err}",
-                        s.id
-                    );
+                let existing = database.get_google_connection(&s.id).await.ok().flatten();
+                let should_link = match existing {
+                    None => true,
+                    Some(conn) => {
+                        conn.last_error.is_some()
+                            || prior_grant_refresh_enc
+                                .as_deref()
+                                .is_some_and(|prev| prev == conn.refresh_token_encrypted)
+                    }
+                };
+                if should_link {
+                    if let Err(err) =
+                        link_google_grant_to_session(database, vault, user_id, &s.id).await
+                    {
+                        tracing::warn!(
+                            "failed to auto-link Google Calendar for session {}: {err}",
+                            s.id
+                        );
+                    }
                 }
             }
         }
-    } else if let Err(err) = database.set_google_user_sync(user_id, false).await {
-        tracing::warn!("failed to disable google_user_sync for user {user_id}: {err}");
     }
 
     Ok(())
@@ -842,5 +870,93 @@ mod tests {
         let grant = db.get_google_user_grant(user.id).await.unwrap().unwrap();
         assert_eq!(grant.sync_enabled, 0);
         assert!(db.get_google_connection("sess-c").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_persist_google_login_grant_does_not_revive_revoked_refresh_token_after_disconnect() {
+        let temp = tempdir().unwrap();
+        let db = Database::connect(temp.path().join("auth_no_revive.db")).await.unwrap();
+        let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+
+        let user = db.get_or_create_user("google:sub-rev", "Rev").await.unwrap();
+        persist_google_login_grant(
+            &db,
+            &vault,
+            user.id,
+            "sub-rev",
+            "rev@example.com",
+            "at-1",
+            "rt-revoked",
+            LOGIN_SCOPE,
+            "2099-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        // User disconnects Google Calendar -> sync_enabled = 0
+        db.set_google_user_sync(user.id, false).await.unwrap();
+
+        // Later re-login where Google omits refresh_token -> must NOT revive rt-revoked
+        persist_google_login_grant(
+            &db,
+            &vault,
+            user.id,
+            "sub-rev",
+            "rev@example.com",
+            "at-2",
+            "",
+            LOGIN_SCOPE,
+            "2099-02-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        let grant = db.get_google_user_grant(user.id).await.unwrap().unwrap();
+        let tokens = crate::google::extract_grant_tokens(&vault, &grant.credentials_encrypted).unwrap();
+        assert_eq!(vault.decrypt(&tokens.refresh_token_encrypted).unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn test_persist_google_login_grant_preserves_manually_connected_different_account() {
+        let temp = tempdir().unwrap();
+        let db = Database::connect(temp.path().join("auth_diff_acct.db")).await.unwrap();
+        let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+
+        let user = db.get_or_create_user("google:sub-a2", "Multi").await.unwrap();
+        db.create_session("sess-multi", user.id, "HK1", None, None, 24.0)
+            .await
+            .unwrap();
+        // User manually connected Google Account B to their session
+        db.upsert_google_connection(
+            "sess-multi",
+            &vault.encrypt("acct-b-at"),
+            &vault.encrypt("acct-b-rt"),
+            "Bearer",
+            APP_CREATED_SCOPE,
+            "2099-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        db.set_google_calendar_id("sess-multi", "acct-b-cal-id").await.unwrap();
+
+        // User signs back in with Google Account A
+        persist_google_login_grant(
+            &db,
+            &vault,
+            user.id,
+            "sub-a2",
+            "a@example.com",
+            "acct-a-at",
+            "acct-a-rt",
+            LOGIN_SCOPE,
+            "2099-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+        // Account B's connection & calendar_id must NOT be clobbered by Account A
+        let conn = db.get_google_connection("sess-multi").await.unwrap().unwrap();
+        assert_eq!(conn.calendar_id.as_deref(), Some("acct-b-cal-id"));
+        assert_eq!(vault.decrypt(&conn.refresh_token_encrypted).unwrap(), "acct-b-rt");
     }
 }
