@@ -297,6 +297,15 @@ async fn require_web_page_auth(state: &WebState, headers: &HeaderMap) -> Result<
     }
 }
 
+async fn is_cookie_authenticated(state: &WebState, headers: &HeaderMap) -> bool {
+    if state.config.auth_mode.eq_ignore_ascii_case("disabled") {
+        return false;
+    }
+    crate::auth::resolve_session_cookie_user(&state.sessions, &state.database, headers)
+        .await
+        .is_some()
+}
+
 fn html_response(html: String) -> Response {
     Response::builder()
         .status(StatusCode::OK)
@@ -312,7 +321,7 @@ const ICON_SHIELD: &str = r#"<svg class="mt-0.5 h-4 w-4 shrink-0 text-muted-fore
 const ICON_UPLOAD: &str = r#"<svg class="h-5 w-5 shrink-0 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></svg>"#;
 const ICON_MENU: &str = r#"<svg class="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>"#;
 
-fn render_header(active: &str, lang: Lang, current_path: &str) -> String {
+fn render_header(active: &str, lang: Lang, current_path: &str, is_authenticated: bool) -> String {
     let vi = lang.is_vi();
     let nav_items = [
         ("export", "/", if vi { "Xuất lịch" } else { "Export" }),
@@ -353,6 +362,25 @@ fn render_header(active: &str, lang: Lang, current_path: &str) -> String {
         "rounded-[5px] px-2.5 py-1 text-xs font-normal text-muted-foreground hover:text-foreground transition-colors duration-150"
     };
     let menu_label = if vi { "Mở điều hướng" } else { "Toggle navigation" };
+    let logout_label = if vi { "Đăng xuất" } else { "Log out" };
+    let desktop_logout = if is_authenticated {
+        format!(
+            r#"<form method="post" action="/auth/logout" class="hidden sm:inline-flex">
+        <button type="submit" class="rounded-lg hairline-border px-3 py-1.5 text-xs font-medium text-secondary hover:bg-muted hover:text-foreground transition-colors duration-150">{logout_label}</button>
+      </form>"#
+        )
+    } else {
+        String::new()
+    };
+    let mobile_logout = if is_authenticated {
+        format!(
+            r#"<form method="post" action="/auth/logout" class="border-t pt-2 mt-2">
+      <button type="submit" class="block w-full rounded-lg px-3 py-2 text-left text-sm font-medium text-[#DC2626] hover:bg-[#FEF2F2] transition-colors duration-150">{logout_label}</button>
+    </form>"#
+        )
+    } else {
+        String::new()
+    };
 
     format!(
         r#"<header class="sticky top-0 z-20 border-b bg-card/95 backdrop-blur-sm">
@@ -369,6 +397,7 @@ fn render_header(active: &str, lang: Lang, current_path: &str) -> String {
         <a href="/language?lang=vi&amp;next={next_escaped}" class="{vi_cls}">VI</a>
         <a href="/language?lang=en&amp;next={next_escaped}" class="{en_cls}">EN</a>
       </div>
+      {desktop_logout}
       <button type="button" id="mobile-menu-btn" aria-expanded="false" aria-controls="mobile-nav" aria-label="{menu_label}" class="inline-flex h-9 w-9 items-center justify-center rounded-lg hairline-border text-foreground hover:bg-muted transition-colors duration-150 sm:hidden">
         {ICON_MENU}
       </button>
@@ -376,6 +405,7 @@ fn render_header(active: &str, lang: Lang, current_path: &str) -> String {
   </div>
   <nav id="mobile-nav" class="hidden border-t bg-card px-4 py-3 space-y-1 sm:hidden" aria-label="Mobile navigation">
     {mobile_links}
+    {mobile_logout}
   </nav>
 </header>"#
     )
@@ -403,8 +433,15 @@ fn render_footer(lang: Lang) -> String {
     )
 }
 
-pub(crate) fn render_layout(title: &str, active: &str, lang: Lang, current_path: &str, main_html: &str) -> String {
-    let header = render_header(active, lang, current_path);
+pub(crate) fn render_layout(
+    title: &str,
+    active: &str,
+    lang: Lang,
+    current_path: &str,
+    is_authenticated: bool,
+    main_html: &str,
+) -> String {
+    let header = render_header(active, lang, current_path, is_authenticated);
     let footer = render_footer(lang);
     let page_title = escape_html(title);
 
@@ -445,7 +482,7 @@ pub(crate) fn render_layout(title: &str, active: &str, lang: Lang, current_path:
     )
 }
 
-fn render_quick_export_page(lang: Lang) -> String {
+fn render_quick_export_page(lang: Lang, is_authenticated: bool) -> String {
     let vi = lang.is_vi();
     let (default_start, default_end) = rolling_window_range(None);
     let start_str = default_start.format("%Y-%m-%d").to_string();
@@ -976,10 +1013,10 @@ fn render_quick_export_page(lang: Lang) -> String {
         ok_events_js = serde_json::to_string(ok_events).unwrap(),
     );
 
-    render_layout(panel_title, "export", lang, "/", &main_html)
+    render_layout(panel_title, "export", lang, "/", is_authenticated, &main_html)
 }
 
-fn render_about_page(lang: Lang) -> String {
+fn render_about_page(lang: Lang, is_authenticated: bool) -> String {
     let vi = lang.is_vi();
     let title = if vi { "Giới thiệu" } else { "About" };
     let h1 = if vi {
@@ -1049,7 +1086,7 @@ fn render_about_page(lang: Lang) -> String {
 </div>"#
     );
 
-    render_layout(title, "about", lang, "/about", &main_html)
+    render_layout(title, "about", lang, "/about", is_authenticated, &main_html)
 }
 
 static EDUONE_PROBE_CACHE: tokio::sync::Mutex<Option<(Instant, bool, Option<u128>)>> =
@@ -1098,6 +1135,7 @@ fn render_status_page(
     eduone_ok: bool,
     eduone_ms: Option<u128>,
     google_configured: bool,
+    is_authenticated: bool,
 ) -> String {
     let vi = lang.is_vi();
     let title = if vi { "Trạng thái hệ thống" } else { "System status" };
@@ -1227,10 +1265,10 @@ fn render_status_page(
 </div>"#
     );
 
-    render_layout(title, "status", lang, "/status", &main_html)
+    render_layout(title, "status", lang, "/status", is_authenticated, &main_html)
 }
 
-fn render_legal_page(lang: Lang, is_privacy: bool) -> String {
+fn render_legal_page(lang: Lang, is_privacy: bool, is_authenticated: bool) -> String {
     let vi = lang.is_vi();
     let privacy_tab = if vi { "Chính sách quyền riêng tư" } else { "Privacy Policy" };
     let terms_tab = if vi { "Điều khoản sử dụng" } else { "Terms of Service" };
@@ -1302,12 +1340,17 @@ fn render_legal_page(lang: Lang, is_privacy: bool) -> String {
 </div>"#
     );
 
-    render_layout(title, "", lang, path, &main_html)
+    render_layout(title, "", lang, path, is_authenticated, &main_html)
 }
 
-async fn root_handler(headers: HeaderMap, Query(q): Query<PageQuery>) -> Response {
+async fn root_handler(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<PageQuery>,
+) -> Response {
     let lang = Lang::from_request(&headers, q.lang.as_deref());
-    html_response(render_quick_export_page(lang))
+    let is_authenticated = is_cookie_authenticated(&state, &headers).await;
+    html_response(render_quick_export_page(lang, is_authenticated))
 }
 
 #[derive(Deserialize)]
@@ -1358,11 +1401,13 @@ async fn dashboard_handler(
             .unwrap_or_default();
         views.push(DashboardSessionView::from_parts(s, google, runs, &exports_dir));
     }
+    let is_authenticated = is_cookie_authenticated(&state, &headers).await;
     html_response(render_dashboard_page(
         lang,
         &views,
         state.config.google_oauth_configured(),
         state.config.sync_interval_hours,
+        is_authenticated,
     ))
 }
 
@@ -1484,7 +1529,13 @@ async fn developers_handler(
         .list_api_tokens(owner_id)
         .await
         .unwrap_or_default();
-    html_response(render_developers_page(lang, &tokens, first_id.as_deref()))
+    let is_authenticated = is_cookie_authenticated(&state, &headers).await;
+    html_response(render_developers_page(
+        lang,
+        &tokens,
+        first_id.as_deref(),
+        is_authenticated,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1521,11 +1572,13 @@ async fn settings_handler(
             }
         }
     }
+    let is_authenticated = is_cookie_authenticated(&state, &headers).await;
     html_response(render_settings_page(
         lang,
         &state.config,
         &sessions,
         has_google_calendar,
+        is_authenticated,
     ))
 }
 
@@ -1613,7 +1666,13 @@ async fn session_login_portal_handler(
     } else {
         &session.label
     };
-    html_response(render_login_portal_page(lang, &session.id, label))
+    let is_authenticated = is_cookie_authenticated(&state, &headers).await;
+    html_response(render_login_portal_page(
+        lang,
+        &session.id,
+        label,
+        is_authenticated,
+    ))
 }
 
 async fn session_login_status_handler(
@@ -1716,9 +1775,14 @@ async fn session_login_stream_handler(
         .unwrap()
 }
 
-async fn about_handler(headers: HeaderMap, Query(q): Query<PageQuery>) -> Response {
+async fn about_handler(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<PageQuery>,
+) -> Response {
     let lang = Lang::from_request(&headers, q.lang.as_deref());
-    html_response(render_about_page(lang))
+    let is_authenticated = is_cookie_authenticated(&state, &headers).await;
+    html_response(render_about_page(lang, is_authenticated))
 }
 
 async fn status_handler(
@@ -1727,23 +1791,35 @@ async fn status_handler(
     Query(q): Query<PageQuery>,
 ) -> Response {
     let lang = Lang::from_request(&headers, q.lang.as_deref());
+    let is_authenticated = is_cookie_authenticated(&state, &headers).await;
     let (eduone_ok, eduone_ms) = probe_eduone().await;
     html_response(render_status_page(
         lang,
         eduone_ok,
         eduone_ms,
         state.config.google_oauth_configured(),
+        is_authenticated,
     ))
 }
 
-async fn privacy_handler(headers: HeaderMap, Query(q): Query<PageQuery>) -> Response {
+async fn privacy_handler(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<PageQuery>,
+) -> Response {
     let lang = Lang::from_request(&headers, q.lang.as_deref());
-    html_response(render_legal_page(lang, true))
+    let is_authenticated = is_cookie_authenticated(&state, &headers).await;
+    html_response(render_legal_page(lang, true, is_authenticated))
 }
 
-async fn terms_handler(headers: HeaderMap, Query(q): Query<PageQuery>) -> Response {
+async fn terms_handler(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<PageQuery>,
+) -> Response {
     let lang = Lang::from_request(&headers, q.lang.as_deref());
-    html_response(render_legal_page(lang, false))
+    let is_authenticated = is_cookie_authenticated(&state, &headers).await;
+    html_response(render_legal_page(lang, false, is_authenticated))
 }
 
 async fn language_handler(Query(q): Query<LangSwitchQuery>) -> Response {
@@ -2136,6 +2212,10 @@ pub fn create_app(
         .route("/sessions/{id}/stream", get(session_login_stream_handler))
         .route("/sessions/{id}/event", post(session_login_event_handler))
         .route("/sessions/{id}/status", get(session_login_status_handler))
+        .route("/", get(root_handler))
+        .route("/about", get(about_handler))
+        .route("/privacy", get(privacy_handler))
+        .route("/terms", get(terms_handler))
         .route("/developers", get(developers_handler))
         .route("/status", get(status_handler))
         .route("/settings", get(settings_handler))
@@ -2159,11 +2239,7 @@ pub fn create_app(
         .with_state(auth_state);
 
     Router::new()
-        .route("/", get(root_handler))
         .route("/healthz", get(|| async { Json(serde_json::json!({ "ok": true })) }))
-        .route("/about", get(about_handler))
-        .route("/privacy", get(privacy_handler))
-        .route("/terms", get(terms_handler))
         .route("/language", get(language_handler))
         .merge(auth_routes)
         .merge(web_state_routes)

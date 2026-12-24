@@ -219,3 +219,368 @@ async fn test_google_sync_window_preserves_past_and_legacy_events_but_deletes_ca
     assert!(remaining_ids.contains(&"g-active-new"));
     assert!(!remaining_ids.contains(&"g-cancelled-in-window"));
 }
+
+#[tokio::test]
+async fn test_list_unmigrated_google_sessions_targets_legacy_qldt_only() {
+    let temp = tempdir().unwrap();
+    let db = Database::connect(temp.path().join("notice_targets.db"))
+        .await
+        .unwrap();
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let enc_acc = vault.encrypt("acc");
+    let enc_ref = vault.encrypt("ref");
+
+    let add_gconn = |sid: &'static str| {
+        let db = db.clone();
+        let enc_acc = enc_acc.clone();
+        let enc_ref = enc_ref.clone();
+        async move {
+            db.upsert_google_connection(
+                sid,
+                &enc_acc,
+                &enc_ref,
+                "Bearer",
+                "https://www.googleapis.com/auth/calendar.app.created",
+                "2099-01-01T00:00:00Z",
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    // 1. Migrated active EduOne user (should be excluded)
+    let u1 = db.get_or_create_user("u1", "Migrated").await.unwrap();
+    db.create_session("sess-migrated", u1.id, "EduOne", None, None, 24.0)
+        .await
+        .unwrap();
+    db.update_session_credentials("sess-migrated", "p1", "tok1", "fp1")
+        .await
+        .unwrap();
+    db.update_session_sync_result(
+        "sess-migrated",
+        "2026-12-20T15:00:00Z",
+        "ok",
+        None,
+        Some(phenikaa_server::db::STATUS_ACTIVE),
+    )
+    .await
+    .unwrap();
+    db.record_sync_run(&phenikaa_server::db::NewSyncRun {
+        session_id: "sess-migrated",
+        started_at: "2026-12-20T15:00:00Z",
+        finished_at: Some("2026-12-20T15:00:05Z"),
+        ok: true,
+        refreshed_token: false,
+        events: Some(12),
+        detail: Some("saved 12 events"),
+    })
+    .await
+    .unwrap();
+    add_gconn("sess-migrated").await;
+
+    // 2. Legacy QLDT user whose sync failed -> needs_human (included)
+    let u2 = db.get_or_create_user("u2", "Stuck").await.unwrap();
+    db.create_session("sess-needs-human", u2.id, "QLDT", None, None, 24.0)
+        .await
+        .unwrap();
+    db.update_session_sync_result(
+        "sess-needs-human",
+        "2026-12-15T15:00:00Z",
+        "error",
+        Some("session expired"),
+        Some(phenikaa_server::db::STATUS_NEEDS_HUMAN),
+    )
+    .await
+    .unwrap();
+    add_gconn("sess-needs-human").await;
+
+    // 3. Pending login user with Google connected (included)
+    let u3 = db.get_or_create_user("u3", "Pending").await.unwrap();
+    db.create_session("sess-pending", u3.id, "Pending", None, None, 24.0)
+        .await
+        .unwrap();
+    add_gconn("sess-pending").await;
+
+    // 4. Old QLDT session still marked active/ok from before EduOne cutoff
+    let u4 = db.get_or_create_user("u4", "OldQLDT").await.unwrap();
+    db.create_session("sess-old-qldt", u4.id, "Old", None, None, 24.0)
+        .await
+        .unwrap();
+    db.update_session_credentials("sess-old-qldt", "p4", "tok4", "fp4")
+        .await
+        .unwrap();
+    db.update_session_sync_result(
+        "sess-old-qldt",
+        "2026-12-01T15:00:00Z",
+        "ok",
+        None,
+        Some(phenikaa_server::db::STATUS_ACTIVE),
+    )
+    .await
+    .unwrap();
+    add_gconn("sess-old-qldt").await;
+
+    // 5. Needs-human user WITHOUT Google connection (excluded)
+    let u5 = db.get_or_create_user("u5", "NoGoogle").await.unwrap();
+    db.create_session("sess-no-google", u5.id, "NoG", None, None, 24.0)
+        .await
+        .unwrap();
+
+    // Without cutoff: targets needs-human + pending
+    let no_cutoff = db.list_unmigrated_google_sessions(None).await.unwrap();
+    let ids_no_cutoff: Vec<&str> = no_cutoff.iter().map(|(s, _)| s.id.as_str()).collect();
+    assert_eq!(ids_no_cutoff, vec!["sess-needs-human", "sess-pending"]);
+
+    // With EduOne cutoff (using +07:00 offset to verify timezone-aware RFC3339 comparison)
+    let with_cutoff = db
+        .list_unmigrated_google_sessions(Some("2026-12-12T07:00:00+07:00"))
+        .await
+        .unwrap();
+    let ids_with_cutoff: Vec<&str> = with_cutoff.iter().map(|(s, _)| s.id.as_str()).collect();
+    assert_eq!(
+        ids_with_cutoff,
+        vec!["sess-needs-human", "sess-pending", "sess-old-qldt"]
+    );
+}
+
+#[tokio::test]
+async fn test_upsert_migration_notice_events_creates_three_slots_idempotently() {
+    let server = MockServer::start();
+
+    let _mock_cal_check = server.mock(|when, then| {
+        when.method(httpmock::Method::GET).path("/calendars/app-cal");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"id": "app-cal"}"#);
+    });
+
+    let mock_fri = server.mock(|when, then| {
+        when.method(POST)
+            .path("/calendars/app-cal/events")
+            .body_contains("2026-12-25T22:00:00")
+            .body_contains("2026-12-25T22:30:00")
+            .body_contains("Asia/Ho_Chi_Minh")
+            .body_contains("https://calendar.example.edu")
+            .body_contains("Kết nối tài khoản EduOne")
+            .body_contains("Thịnh hoặc Thái");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"id": "notice-fri"}"#);
+    });
+    let mock_sat = server.mock(|when, then| {
+        when.method(POST)
+            .path("/calendars/app-cal/events")
+            .body_contains("2026-12-26T22:00:00");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"id": "notice-sat"}"#);
+    });
+    let mock_sun = server.mock(|when, then| {
+        when.method(POST)
+            .path("/calendars/app-cal/events")
+            .body_contains("2026-12-27T22:00:00");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"id": "notice-sun"}"#);
+    });
+
+    let mock_put_fri = server.mock(|when, then| {
+        when.method(PUT).path("/calendars/app-cal/events/notice-fri");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"id": "notice-fri"}"#);
+    });
+    let mock_put_sat = server.mock(|when, then| {
+        when.method(PUT).path("/calendars/app-cal/events/notice-sat");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"id": "notice-sat"}"#);
+    });
+    let mock_put_sun = server.mock(|when, then| {
+        when.method(PUT).path("/calendars/app-cal/events/notice-sun");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"id": "notice-sun"}"#);
+    });
+
+    let temp = tempdir().unwrap();
+    let db = Database::connect(temp.path().join("notice_upsert.db"))
+        .await
+        .unwrap();
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let user = db.get_or_create_user("sub-notice", "Notice User").await.unwrap();
+    let sid = "sess-notice";
+    db.create_session(sid, user.id, "Legacy", None, None, 24.0)
+        .await
+        .unwrap();
+    db.upsert_google_connection(
+        sid,
+        &vault.encrypt("valid-access-token"),
+        &vault.encrypt("valid-refresh-token"),
+        "Bearer",
+        "https://www.googleapis.com/auth/calendar.app.created",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    db.set_google_calendar_id(sid, "app-cal").await.unwrap();
+
+    // Seed an existing schedule link to verify notice upsert never deletes user schedule events
+    db.upsert_google_event_link(sid, "existing-class", "g-class-1", "app-cal", Some("2026-12-26"))
+        .await
+        .unwrap();
+
+    let cfg = GoogleOAuthConfig {
+        client_id: "cid".into(),
+        client_secret: "csec".into(),
+        redirect_uri: "http://localhost/cb".into(),
+    };
+    let google = GoogleCalendarService::new(cfg, db.clone(), vault)
+        .with_calendars_url(format!("{}/calendars", server.base_url()));
+
+    // Non-Friday rejected
+    let thursday = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+    assert!(google
+        .upsert_migration_notice_events(sid, thursday, "https://calendar.example.edu")
+        .await
+        .is_err());
+
+    // Unsafe URL rejected
+    let friday = chrono::NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+    assert!(google
+        .upsert_migration_notice_events(sid, friday, "javascript:alert(1)")
+        .await
+        .is_err());
+
+    // First run creates 3 events (Fri/Sat/Sun at 22:00 ICT)
+    let first = google
+        .upsert_migration_notice_events(sid, friday, "https://calendar.example.edu/")
+        .await
+        .unwrap();
+    assert!(first.ok);
+    assert_eq!(first.created, 3);
+    assert_eq!(first.updated, 0);
+    assert_eq!(first.deleted, 0);
+    mock_fri.assert_hits(1);
+    mock_sat.assert_hits(1);
+    mock_sun.assert_hits(1);
+
+    // Second run updates the same 3 events idempotently (no duplicates)
+    let second = google
+        .upsert_migration_notice_events(sid, friday, "https://calendar.example.edu")
+        .await
+        .unwrap();
+    assert!(second.ok);
+    assert_eq!(second.created, 0);
+    assert_eq!(second.updated, 3);
+    mock_put_fri.assert_hits(1);
+    mock_put_sat.assert_hits(1);
+    mock_put_sun.assert_hits(1);
+
+    // Pre-existing class link is preserved alongside the 3 notice links
+    let links = db.list_google_event_links(sid, "app-cal").await.unwrap();
+    assert_eq!(links.len(), 4);
+    assert!(links.iter().any(|l| l.google_event_id == "g-class-1"));
+}
+
+#[tokio::test]
+async fn test_upsert_test_event_dec_1_midnight_to_everyone_idempotently() {
+    let server = MockServer::start();
+
+    let _mock_cal_check = server.mock(|when, then| {
+        when.method(httpmock::Method::GET).path("/calendars/app-cal");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"id": "app-cal"}"#);
+    });
+
+    let mock_post = server.mock(|when, then| {
+        when.method(POST)
+            .path("/calendars/app-cal/events")
+            .body_contains("2026-12-01T00:00:00")
+            .body_contains("2026-12-01T00:30:00")
+            .body_contains("Asia/Ho_Chi_Minh");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"id": "test-evt-dec1"}"#);
+    });
+
+    let mock_put = server.mock(|when, then| {
+        when.method(PUT)
+            .path("/calendars/app-cal/events/test-evt-dec1");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(r#"{"id": "test-evt-dec1"}"#);
+    });
+
+    let temp = tempdir().unwrap();
+    let db = Database::connect(temp.path().join("test_evt.db"))
+        .await
+        .unwrap();
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+
+    // Two users: one migrated active, one pending, plus one without Google
+    let u1 = db.get_or_create_user("u-all-1", "Active").await.unwrap();
+    db.create_session("s1", u1.id, "S1", None, None, 24.0)
+        .await
+        .unwrap();
+    db.update_session_credentials("s1", "p1", "tok1", "fp1")
+        .await
+        .unwrap();
+    db.upsert_google_connection(
+        "s1",
+        &vault.encrypt("valid-access"),
+        &vault.encrypt("valid-refresh"),
+        "Bearer",
+        "https://www.googleapis.com/auth/calendar.app.created",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    db.set_google_calendar_id("s1", "app-cal").await.unwrap();
+
+    let u2 = db.get_or_create_user("u-all-2", "Pending").await.unwrap();
+    db.create_session("s2", u2.id, "S2", None, None, 24.0)
+        .await
+        .unwrap();
+    db.upsert_google_connection(
+        "s2",
+        &vault.encrypt("valid-access"),
+        &vault.encrypt("valid-refresh"),
+        "Bearer",
+        "https://www.googleapis.com/auth/calendar.app.created",
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+
+    let u3 = db.get_or_create_user("u-all-3", "NoGoogle").await.unwrap();
+    db.create_session("s3", u3.id, "S3", None, None, 24.0)
+        .await
+        .unwrap();
+
+    let all_google = db.list_all_google_sessions().await.unwrap();
+    let ids: Vec<&str> = all_google.iter().map(|(s, _)| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["s1", "s2"]);
+
+    let cfg = GoogleOAuthConfig {
+        client_id: "cid".into(),
+        client_secret: "csec".into(),
+        redirect_uri: "http://localhost/cb".into(),
+    };
+    let google = GoogleCalendarService::new(cfg, db.clone(), vault)
+        .with_calendars_url(format!("{}/calendars", server.base_url()));
+
+    let dec1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let first = google.upsert_test_event("s1", dec1).await.unwrap();
+    assert!(first.ok);
+    assert_eq!(first.created, 1);
+    assert_eq!(first.updated, 0);
+    mock_post.assert_hits(1);
+
+    let second = google.upsert_test_event("s1", dec1).await.unwrap();
+    assert!(second.ok);
+    assert_eq!(second.created, 0);
+    assert_eq!(second.updated, 1);
+    mock_put.assert_hits(1);
+}

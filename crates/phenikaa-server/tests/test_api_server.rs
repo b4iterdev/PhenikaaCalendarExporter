@@ -1357,6 +1357,89 @@ async fn test_browser_cookie_auth_logout_export_download_and_token_revoke_alias(
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
+    // 5b. Authenticated HTML pages show logout button and 22:00 ICT schedule; unauthenticated / does not
+    let dash_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard")
+                .header("cookie", &cookie_hdr)
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dash_res.status(), StatusCode::OK);
+    let dash_html = String::from_utf8(
+        dash_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(dash_html.contains(r#"action="/auth/logout""#));
+    assert!(!dash_html.contains("05:00 ICT"));
+
+    let settings_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/settings")
+                .header("cookie", &cookie_hdr)
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings_res.status(), StatusCode::OK);
+    let settings_html = String::from_utf8(
+        settings_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(settings_html.contains(r#"action="/auth/logout""#));
+    assert!(settings_html.contains("22:00 ICT"));
+    assert!(!settings_html.contains("05:00 ICT"));
+
+    let anon_root = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anon_root.status(), StatusCode::OK);
+    let anon_html = String::from_utf8(
+        anon_root.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(!anon_html.contains(r#"action="/auth/logout""#));
+
+    // Cross-origin POST /auth/logout must be rejected
+    let cross_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/logout")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_logout.status(), StatusCode::FORBIDDEN);
+
     // 6. POST /auth/logout clears the cookie and redirects to /
     let res = app
         .clone()

@@ -777,6 +777,83 @@ impl Database {
         Ok(())
     }
 
+    pub async fn list_all_google_sessions(
+        &self,
+    ) -> Result<Vec<(Session, GoogleConnection)>, DbError> {
+        let sessions = sqlx::query_as::<_, Session>(
+            r#"SELECT s.* FROM sessions s
+               INNER JOIN google_connections g ON g.session_id = s.id
+               ORDER BY s.created_at ASC"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            if let Some(conn) = self.get_google_connection(&s.id).await? {
+                out.push((s, conn));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_unmigrated_google_sessions(
+        &self,
+        cutoff_iso: Option<&str>,
+    ) -> Result<Vec<(Session, GoogleConnection)>, DbError> {
+        let cutoff_utc = cutoff_iso
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+
+        let sessions = sqlx::query_as::<_, Session>(
+            r#"SELECT s.* FROM sessions s
+               INNER JOIN google_connections g ON g.session_id = s.id
+               ORDER BY s.created_at ASC"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::new();
+        for s in sessions {
+            let needs_migration = if s.status != STATUS_ACTIVE
+                || s.last_sync_status.as_deref() != Some("ok")
+            {
+                true
+            } else if let Some(cutoff) = cutoff_utc {
+                let last_sync_after_cutoff = s
+                    .last_sync_at
+                    .as_deref()
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    .is_some_and(|dt| dt.with_timezone(&Utc) >= cutoff);
+
+                if !last_sync_after_cutoff {
+                    true
+                } else {
+                    let runs = self.get_sync_runs(&s.id, 20).await?;
+                    !runs.iter().any(|r| {
+                        r.ok != 0
+                            && r.finished_at
+                                .as_deref()
+                                .or(Some(r.started_at.as_str()))
+                                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                                .is_some_and(|dt| dt.with_timezone(&Utc) >= cutoff)
+                    })
+                }
+            } else {
+                false
+            };
+
+            if needs_migration {
+                if let Some(conn) = self.get_google_connection(&s.id).await? {
+                    out.push((s, conn));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn list_google_event_links(
         &self,
         session_id: &str,
