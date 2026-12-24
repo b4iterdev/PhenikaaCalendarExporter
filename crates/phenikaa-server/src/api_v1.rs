@@ -471,7 +471,22 @@ pub async fn create_session_handler(
         )
         .await
     {
-        Ok(session) => ok_resp(serde_json::json!(session)).into_response(),
+        Ok(session) => {
+            if let Err(err) = crate::google::link_google_grant_to_session(
+                &state.database,
+                state.sync_engine.vault(),
+                owner_id,
+                &session.id,
+            )
+            .await
+            {
+                tracing::warn!(
+                    "failed to auto-link Google Calendar for API session {}: {err}",
+                    session.id
+                );
+            }
+            ok_resp(serde_json::json!(session)).into_response()
+        }
         Err(crate::db::DbError::OwnerSessionExists) => err_resp(
             StatusCode::CONFLICT,
             "session_exists",

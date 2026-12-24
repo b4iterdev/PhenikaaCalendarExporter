@@ -1506,3 +1506,229 @@ async fn test_static_dir_env_override() {
     let body = res.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"body{color:#2563eb}");
 }
+
+fn mint_google_session_cookie(
+    state_dir: &std::path::Path,
+    oidc_sub: &str,
+    google_sub: &str,
+    name: &str,
+) -> String {
+    let secret = phenikaa_server::auth::load_or_create_cookie_secret(state_dir);
+    let signer = phenikaa_server::session::SignedSessions::new(secret);
+    let mut claims = serde_json::Map::new();
+    claims.insert("sub".into(), serde_json::json!(oidc_sub));
+    claims.insert("google_sub".into(), serde_json::json!(google_sub));
+    claims.insert("name".into(), serde_json::json!(name));
+    claims.insert("auth_mode".into(), serde_json::json!("google"));
+    let cookie_val = signer.create(&claims, Some(3600));
+    format!("phenikaa_session={cookie_val}")
+}
+
+async fn seed_google_user(
+    database: &Database,
+    vault: &TokenVault,
+    google_sub: &str,
+    email: &str,
+    name: &str,
+    scope: &str,
+) -> phenikaa_server::db::User {
+    let oidc_sub = format!("google:{google_sub}");
+    let user = database.get_or_create_user(&oidc_sub, name).await.unwrap();
+    let creds = serde_json::json!({
+        "access_token_encrypted": vault.encrypt("google-login-at"),
+        "refresh_token_encrypted": vault.encrypt("google-login-rt"),
+        "has_refresh": true,
+        "scope": scope,
+        "expires_at": "2099-01-01T00:00:00Z",
+    });
+    database
+        .save_google_user_grant(user.id, google_sub, email, &vault.encrypt(&creds.to_string()))
+        .await
+        .unwrap();
+    user
+}
+
+#[tokio::test]
+async fn test_google_login_user_dashboard_session_auto_connects_calendar() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "google".to_string();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost/auth/google/callback".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault.clone(),
+        None,
+    ));
+    let app = create_app(config.clone(), database.clone(), sync_engine, None);
+
+    let user = seed_google_user(
+        &database,
+        &vault,
+        "gsub-dash-1",
+        "student@st.phenikaa-uni.edu.vn",
+        "Student One",
+        phenikaa_server::auth::LOGIN_SCOPE,
+    )
+    .await;
+    let cookie_hdr = mint_google_session_cookie(
+        &config.state_dir,
+        &user.oidc_sub,
+        "gsub-dash-1",
+        &user.display_name,
+    );
+
+    // Create a session via /dashboard/sessions
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/dashboard/sessions")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("label=HK1+2026"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+
+    // Verify DB google_connections was auto-populated from google_user_grants
+    let sessions = database.list_sessions_by_owner(user.id).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    let conn = database
+        .get_google_connection(&sessions[0].id)
+        .await
+        .unwrap()
+        .expect("Google Calendar should be auto-connected from sign-in grant");
+    assert_eq!(
+        vault.decrypt(&conn.access_token_encrypted).unwrap(),
+        "google-login-at"
+    );
+    assert_eq!(
+        vault.decrypt(&conn.refresh_token_encrypted).unwrap(),
+        "google-login-rt"
+    );
+
+    // Dashboard immediately renders Google Calendar as connected without a second OAuth step
+    let dash = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard")
+                .header("cookie", &cookie_hdr)
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dash.status(), StatusCode::OK);
+    let html = String::from_utf8(dash.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(html.contains("Đã kết nối Google Calendar"));
+    assert!(html.contains("js-google-disconnect"));
+    assert!(!html.contains("Kết nối Google Calendar"));
+}
+
+#[tokio::test]
+async fn test_google_login_user_api_session_auto_connects_calendar_and_isolates_users() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "google".to_string();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost/auth/google/callback".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault.clone(),
+        None,
+    ));
+    let app = create_app(config.clone(), database.clone(), sync_engine, None);
+
+    // User A: granted calendar scope
+    let user_a = seed_google_user(
+        &database,
+        &vault,
+        "gsub-api-a",
+        "a@example.com",
+        "User A",
+        phenikaa_server::auth::LOGIN_SCOPE,
+    )
+    .await;
+    let cookie_a = mint_google_session_cookie(
+        &config.state_dir,
+        &user_a.oidc_sub,
+        "gsub-api-a",
+        &user_a.display_name,
+    );
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions")
+                .header("cookie", &cookie_a)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"api-sess-a","label":"API A"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(database.get_google_connection("api-sess-a").await.unwrap().is_some());
+
+    // User B: opted out of calendar scope during Google Sign-In
+    let user_b = seed_google_user(
+        &database,
+        &vault,
+        "gsub-api-b",
+        "b@example.com",
+        "User B",
+        "openid email profile",
+    )
+    .await;
+    let cookie_b = mint_google_session_cookie(
+        &config.state_dir,
+        &user_b.oidc_sub,
+        "gsub-api-b",
+        &user_b.display_name,
+    );
+
+    let res_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions")
+                .header("cookie", &cookie_b)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"api-sess-b","label":"API B"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_b.status(), StatusCode::OK);
+    // User B must NOT inherit User A's grant nor auto-connect without calendar scope
+    assert!(database.get_google_connection("api-sess-b").await.unwrap().is_none());
+}

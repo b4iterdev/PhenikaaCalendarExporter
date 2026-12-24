@@ -29,6 +29,7 @@ use tower_http::services::ServeDir;
 struct WebState {
     config: ServerConfig,
     database: Database,
+    vault: crate::crypto::TokenVault,
     broker: LoginBroker,
     google_service: Option<crate::google::GoogleCalendarService>,
     oneshot_limiter: Arc<crate::rate_limit::IpRateLimiter>,
@@ -1444,7 +1445,7 @@ async fn create_dashboard_session_handler(
             return (StatusCode::BAD_REQUEST, "Start date must not be after end date").into_response();
         }
     }
-    let _ = state
+    if state
         .database
         .create_session(
             &sid,
@@ -1454,7 +1455,22 @@ async fn create_dashboard_session_handler(
             r_end.map(|d| d.format("%Y-%m-%d").to_string()).as_deref(),
             interval,
         )
-        .await;
+        .await
+        .is_ok()
+    {
+        if let Err(err) = crate::google::link_google_grant_to_session(
+            &state.database,
+            &state.vault,
+            owner_id,
+            &sid,
+        )
+        .await
+        {
+            tracing::warn!(
+                "failed to auto-link Google Calendar for dashboard session {sid}: {err}"
+            );
+        }
+    }
     Redirect::to("/dashboard").into_response()
 }
 
@@ -2167,6 +2183,7 @@ pub fn create_app(
     let web_state = WebState {
         config: config.clone(),
         database: app_state.database.clone(),
+        vault: app_state.sync_engine.vault().clone(),
         broker,
         google_service,
         oneshot_limiter,
