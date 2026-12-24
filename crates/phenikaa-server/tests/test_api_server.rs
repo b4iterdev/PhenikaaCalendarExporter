@@ -1732,3 +1732,195 @@ async fn test_google_login_user_api_session_auto_connects_calendar_and_isolates_
     // User B must NOT inherit User A's grant nor auto-connect without calendar scope
     assert!(database.get_google_connection("api-sess-b").await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_google_disconnect_keeps_login_and_prevents_relink_on_new_session() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "google".to_string();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost/auth/google/callback".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault.clone(),
+        None,
+    ));
+    let app = create_app(config.clone(), database.clone(), sync_engine, None);
+
+    let user = seed_google_user(
+        &database,
+        &vault,
+        "gsub-disc-1",
+        "disc@example.com",
+        "Disc User",
+        phenikaa_server::auth::LOGIN_SCOPE,
+    )
+    .await;
+    let cookie_hdr = mint_google_session_cookie(
+        &config.state_dir,
+        &user.oidc_sub,
+        "gsub-disc-1",
+        &user.display_name,
+    );
+
+    // 1. Create session -> auto-connected
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"disc-sess-1","label":"Disc 1"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(database.get_google_connection("disc-sess-1").await.unwrap().is_some());
+
+    // 2. Disconnect Google Calendar
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/google/disconnect")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"session_id":"disc-sess-1"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(database.get_google_connection("disc-sess-1").await.unwrap().is_none());
+
+    // 3. User remains logged in on /dashboard and sees "Connect Google Calendar"
+    let dash = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard")
+                .header("cookie", &cookie_hdr)
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dash.status(), StatusCode::OK);
+    let html = String::from_utf8(dash.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(html.contains("Kết nối Google Calendar"));
+
+    let grant = database.get_google_user_grant(user.id).await.unwrap().unwrap();
+    assert_eq!(grant.sync_enabled, 0);
+
+    // 4. Delete session and create a new session -> revoked grant must NOT auto-relink
+    let del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/sessions/disc-sess-1")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+
+    let res2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"disc-sess-2","label":"Disc 2"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    assert!(
+        database.get_google_connection("disc-sess-2").await.unwrap().is_none(),
+        "revoked grant must not auto-relink after disconnect"
+    );
+}
+
+#[tokio::test]
+async fn test_delete_account_with_zero_sessions_cleans_up_google_grant() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "google".to_string();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost/auth/google/callback".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault.clone(),
+        None,
+    ));
+    let app = create_app(config.clone(), database.clone(), sync_engine, None);
+
+    let user = seed_google_user(
+        &database,
+        &vault,
+        "gsub-del-0",
+        "del0@example.com",
+        "Zero Session User",
+        phenikaa_server::auth::LOGIN_SCOPE,
+    )
+    .await;
+    let cookie_hdr = mint_google_session_cookie(
+        &config.state_dir,
+        &user.oidc_sub,
+        "gsub-del-0",
+        &user.display_name,
+    );
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/account/delete")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("confirmation=DELETE"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get("location").unwrap(), "/");
+    assert!(database.find_user(&user.oidc_sub).await.unwrap().is_none());
+    assert!(database.get_google_user_grant(user.id).await.unwrap().is_none());
+}

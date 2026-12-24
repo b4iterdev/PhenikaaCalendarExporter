@@ -1644,6 +1644,11 @@ async fn delete_account_handler(
             }
         }
     }
+    if sessions.is_empty() {
+        if let Some(gs) = &state.google_service {
+            let _ = gs.revoke_user_grant(owner_id).await;
+        }
+    }
     let _ = state.database.delete_user(owner_id).await;
     let target = if state.config.auth_mode.eq_ignore_ascii_case("disabled") {
         "/settings"
