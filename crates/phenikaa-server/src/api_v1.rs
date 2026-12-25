@@ -478,7 +478,22 @@ pub async fn create_session_handler(
         )
         .await
     {
-        Ok(session) => ok_resp(serde_json::json!(session)).into_response(),
+        Ok(session) => {
+            if let Err(err) = crate::google::link_google_grant_to_session(
+                &state.database,
+                state.sync_engine.vault(),
+                owner_id,
+                &session.id,
+            )
+            .await
+            {
+                tracing::warn!(
+                    "failed to auto-link Google Calendar for API session {}: {err}",
+                    session.id
+                );
+            }
+            ok_resp(serde_json::json!(session)).into_response()
+        }
         Err(crate::db::DbError::OwnerSessionExists) => err_resp(
             StatusCode::CONFLICT,
             "session_exists",
@@ -892,11 +907,22 @@ pub async fn google_disconnect_handler(
             .map_err(|e| e.to_string())
     };
     match res {
-        Ok(()) => ok_resp(serde_json::json!({
-            "disconnected": true,
-            "session_id": sid
-        }))
-        .into_response(),
+        Ok(()) => {
+            if let Err(err) = state.database.set_google_user_sync(owner_id, false).await {
+                tracing::error!("failed to disable google_user_sync for user {owner_id}: {err}");
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "Internal server error.",
+                )
+                .into_response();
+            }
+            ok_resp(serde_json::json!({
+                "disconnected": true,
+                "session_id": sid
+            }))
+            .into_response()
+        }
         Err(e) => {
             tracing::error!("google_disconnect error: {e}");
             err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response()

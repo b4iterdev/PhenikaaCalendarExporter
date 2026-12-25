@@ -1357,6 +1357,89 @@ async fn test_browser_cookie_auth_logout_export_download_and_token_revoke_alias(
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
+    // 5b. Authenticated HTML pages show logout button and 22:00 ICT schedule; unauthenticated / does not
+    let dash_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard")
+                .header("cookie", &cookie_hdr)
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dash_res.status(), StatusCode::OK);
+    let dash_html = String::from_utf8(
+        dash_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(dash_html.contains(r#"action="/auth/logout""#));
+    assert!(!dash_html.contains("05:00 ICT"));
+
+    let settings_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/settings")
+                .header("cookie", &cookie_hdr)
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings_res.status(), StatusCode::OK);
+    let settings_html = String::from_utf8(
+        settings_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(settings_html.contains(r#"action="/auth/logout""#));
+    assert!(settings_html.contains("22:00 ICT"));
+    assert!(!settings_html.contains("05:00 ICT"));
+
+    let anon_root = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anon_root.status(), StatusCode::OK);
+    let anon_html = String::from_utf8(
+        anon_root.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(!anon_html.contains(r#"action="/auth/logout""#));
+
+    // Cross-origin POST /auth/logout must be rejected
+    let cross_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/logout")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_logout.status(), StatusCode::FORBIDDEN);
+
     // 6. POST /auth/logout clears the cookie and redirects to /
     let res = app
         .clone()
@@ -1422,4 +1505,499 @@ async fn test_static_dir_env_override() {
     assert_eq!(res.status(), StatusCode::OK);
     let body = res.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"body{color:#2563eb}");
+}
+
+fn mint_google_session_cookie(
+    state_dir: &std::path::Path,
+    oidc_sub: &str,
+    google_sub: &str,
+    name: &str,
+) -> String {
+    let secret = phenikaa_server::auth::load_or_create_cookie_secret(state_dir);
+    let signer = phenikaa_server::session::SignedSessions::new(secret);
+    let mut claims = serde_json::Map::new();
+    claims.insert("sub".into(), serde_json::json!(oidc_sub));
+    claims.insert("google_sub".into(), serde_json::json!(google_sub));
+    claims.insert("name".into(), serde_json::json!(name));
+    claims.insert("auth_mode".into(), serde_json::json!("google"));
+    let cookie_val = signer.create(&claims, Some(3600));
+    format!("phenikaa_session={cookie_val}")
+}
+
+async fn seed_google_user(
+    database: &Database,
+    vault: &TokenVault,
+    google_sub: &str,
+    email: &str,
+    name: &str,
+    scope: &str,
+) -> phenikaa_server::db::User {
+    let oidc_sub = format!("google:{google_sub}");
+    let user = database.get_or_create_user(&oidc_sub, name).await.unwrap();
+    let creds = serde_json::json!({
+        "access_token_encrypted": vault.encrypt("google-login-at"),
+        "refresh_token_encrypted": vault.encrypt("google-login-rt"),
+        "has_refresh": true,
+        "scope": scope,
+        "expires_at": "2099-01-01T00:00:00Z",
+    });
+    database
+        .save_google_user_grant(user.id, google_sub, email, &vault.encrypt(&creds.to_string()))
+        .await
+        .unwrap();
+    user
+}
+
+#[tokio::test]
+async fn test_google_login_user_dashboard_session_auto_connects_calendar() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "google".to_string();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost/auth/google/callback".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault.clone(),
+        None,
+    ));
+    let app = create_app(config.clone(), database.clone(), sync_engine, None);
+
+    let user = seed_google_user(
+        &database,
+        &vault,
+        "gsub-dash-1",
+        "student@st.phenikaa-uni.edu.vn",
+        "Student One",
+        phenikaa_server::auth::LOGIN_SCOPE,
+    )
+    .await;
+    let cookie_hdr = mint_google_session_cookie(
+        &config.state_dir,
+        &user.oidc_sub,
+        "gsub-dash-1",
+        &user.display_name,
+    );
+
+    // Create a session via /dashboard/sessions
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/dashboard/sessions")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("label=HK1+2026"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+
+    // Verify DB google_connections was auto-populated from google_user_grants
+    let sessions = database.list_sessions_by_owner(user.id).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    let conn = database
+        .get_google_connection(&sessions[0].id)
+        .await
+        .unwrap()
+        .expect("Google Calendar should be auto-connected from sign-in grant");
+    assert_eq!(
+        vault.decrypt(&conn.access_token_encrypted).unwrap(),
+        "google-login-at"
+    );
+    assert_eq!(
+        vault.decrypt(&conn.refresh_token_encrypted).unwrap(),
+        "google-login-rt"
+    );
+
+    // Dashboard immediately renders Google Calendar as connected without a second OAuth step
+    let dash = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard")
+                .header("cookie", &cookie_hdr)
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dash.status(), StatusCode::OK);
+    let html = String::from_utf8(dash.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(html.contains("Đã kết nối Google Calendar"));
+    assert!(html.contains("js-google-disconnect"));
+    assert!(!html.contains("Kết nối Google Calendar"));
+}
+
+#[tokio::test]
+async fn test_google_login_user_api_session_auto_connects_calendar_and_isolates_users() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "google".to_string();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost/auth/google/callback".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault.clone(),
+        None,
+    ));
+    let app = create_app(config.clone(), database.clone(), sync_engine, None);
+
+    // User A: granted calendar scope
+    let user_a = seed_google_user(
+        &database,
+        &vault,
+        "gsub-api-a",
+        "a@example.com",
+        "User A",
+        phenikaa_server::auth::LOGIN_SCOPE,
+    )
+    .await;
+    let cookie_a = mint_google_session_cookie(
+        &config.state_dir,
+        &user_a.oidc_sub,
+        "gsub-api-a",
+        &user_a.display_name,
+    );
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions")
+                .header("cookie", &cookie_a)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"api-sess-a","label":"API A"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(database.get_google_connection("api-sess-a").await.unwrap().is_some());
+
+    // User B: opted out of calendar scope during Google Sign-In
+    let user_b = seed_google_user(
+        &database,
+        &vault,
+        "gsub-api-b",
+        "b@example.com",
+        "User B",
+        "openid email profile",
+    )
+    .await;
+    let cookie_b = mint_google_session_cookie(
+        &config.state_dir,
+        &user_b.oidc_sub,
+        "gsub-api-b",
+        &user_b.display_name,
+    );
+
+    let res_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions")
+                .header("cookie", &cookie_b)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"api-sess-b","label":"API B"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_b.status(), StatusCode::OK);
+    // User B must NOT inherit User A's grant nor auto-connect without calendar scope
+    assert!(database.get_google_connection("api-sess-b").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_google_disconnect_keeps_login_and_prevents_relink_on_new_session() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "google".to_string();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost/auth/google/callback".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault.clone(),
+        None,
+    ));
+    let app = create_app(config.clone(), database.clone(), sync_engine, None);
+
+    let user = seed_google_user(
+        &database,
+        &vault,
+        "gsub-disc-1",
+        "disc@example.com",
+        "Disc User",
+        phenikaa_server::auth::LOGIN_SCOPE,
+    )
+    .await;
+    let cookie_hdr = mint_google_session_cookie(
+        &config.state_dir,
+        &user.oidc_sub,
+        "gsub-disc-1",
+        &user.display_name,
+    );
+
+    // 1. Create session -> auto-connected
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"disc-sess-1","label":"Disc 1"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(database.get_google_connection("disc-sess-1").await.unwrap().is_some());
+
+    // 2. Disconnect Google Calendar
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/google/disconnect")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"session_id":"disc-sess-1"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(database.get_google_connection("disc-sess-1").await.unwrap().is_none());
+
+    // 3. User remains logged in on /dashboard and sees "Connect Google Calendar"
+    let dash = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard")
+                .header("cookie", &cookie_hdr)
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dash.status(), StatusCode::OK);
+    let html = String::from_utf8(dash.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(html.contains("Kết nối Google Calendar"));
+
+    let grant = database.get_google_user_grant(user.id).await.unwrap().unwrap();
+    assert_eq!(grant.sync_enabled, 0);
+
+    // 4. Delete session and create a new session -> revoked grant must NOT auto-relink
+    let del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/sessions/disc-sess-1")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+
+    let res2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sessions")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"id":"disc-sess-2","label":"Disc 2"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    assert!(
+        database.get_google_connection("disc-sess-2").await.unwrap().is_none(),
+        "revoked grant must not auto-relink after disconnect"
+    );
+}
+
+#[tokio::test]
+async fn test_delete_account_with_zero_sessions_cleans_up_google_grant() {
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "google".to_string();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost/auth/google/callback".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault.clone(),
+        None,
+    ));
+    let app = create_app(config.clone(), database.clone(), sync_engine, None);
+
+    let user = seed_google_user(
+        &database,
+        &vault,
+        "gsub-del-0",
+        "del0@example.com",
+        "Zero Session User",
+        phenikaa_server::auth::LOGIN_SCOPE,
+    )
+    .await;
+    let cookie_hdr = mint_google_session_cookie(
+        &config.state_dir,
+        &user.oidc_sub,
+        "gsub-del-0",
+        &user.display_name,
+    );
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/account/delete")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("confirmation=DELETE"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers().get("location").unwrap(), "/");
+    assert!(database.find_user(&user.oidc_sub).await.unwrap().is_none());
+    assert!(database.get_google_user_grant(user.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_delete_account_revokes_user_grant_even_when_session_has_no_google_connection() {
+    let server = httpmock::MockServer::start();
+    let revoke_mock = server.mock(|when, then| {
+        when.method(httpmock::Method::POST)
+            .path("/revoke")
+            .body_contains("token=google-login-rt");
+        then.status(200);
+    });
+
+    let temp = tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.auth_mode = "google".to_string();
+    config.google_client_id = "cid".to_string();
+    config.google_client_secret = "csec".to_string();
+    config.google_redirect_uri = "http://localhost/auth/google/callback".to_string();
+    config.state_dir = temp.path().to_path_buf();
+    config.ensure_dirs().unwrap();
+
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+    let database = Database::connect(config.db_path()).await.unwrap();
+    let gcfg = phenikaa_server::GoogleOAuthConfig {
+        client_id: "cid".into(),
+        client_secret: "csec".into(),
+        redirect_uri: "http://localhost/auth/google/callback".into(),
+    };
+    let gservice = phenikaa_server::GoogleCalendarService::new(gcfg, database.clone(), vault.clone())
+        .with_revoke_url(format!("{}/revoke", server.base_url()));
+    let sync_engine = Arc::new(SyncEngine::new(
+        config.clone(),
+        database.clone(),
+        vault.clone(),
+        Some(gservice.clone()),
+    ));
+    let app = create_app(config.clone(), database.clone(), sync_engine, Some(gservice));
+
+    // User signed in with Google (opted out of calendar scope -> has grant, no google_connection)
+    let user = seed_google_user(
+        &database,
+        &vault,
+        "gsub-del-sess",
+        "delsess@example.com",
+        "Session No Conn",
+        "openid email profile",
+    )
+    .await;
+    database
+        .create_session("sess-no-gconn", user.id, "HK1", None, None, 24.0)
+        .await
+        .unwrap();
+    let cookie_hdr = mint_google_session_cookie(
+        &config.state_dir,
+        &user.oidc_sub,
+        "gsub-del-sess",
+        &user.display_name,
+    );
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/account/delete")
+                .header("cookie", &cookie_hdr)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("confirmation=DELETE"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    revoke_mock.assert_hits(1);
+    assert!(database.find_user(&user.oidc_sub).await.unwrap().is_none());
 }

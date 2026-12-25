@@ -389,7 +389,6 @@ impl Database {
             .execute(&pool)
             .await?;
         }
-
         Ok(Self { pool })
     }
 
@@ -472,20 +471,40 @@ impl Database {
         email: &str,
         credentials_encrypted: &str,
     ) -> Result<(), DbError> {
+        self.save_google_user_grant_with_sync(
+            user_id,
+            google_sub,
+            email,
+            credentials_encrypted,
+            true,
+        )
+        .await
+    }
+
+    pub async fn save_google_user_grant_with_sync(
+        &self,
+        user_id: i64,
+        google_sub: &str,
+        email: &str,
+        credentials_encrypted: &str,
+        sync_enabled: bool,
+    ) -> Result<(), DbError> {
+        let sync_flag: i64 = if sync_enabled { 1 } else { 0 };
         sqlx::query(
             r#"INSERT INTO google_user_grants (user_id, google_sub, email, credentials_encrypted, sync_enabled)
-               VALUES (?, ?, ?, ?, 1)
+               VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(user_id) DO UPDATE SET
                  google_sub = excluded.google_sub,
                  email = excluded.email,
                  credentials_encrypted = excluded.credentials_encrypted,
-                 sync_enabled = 1,
+                 sync_enabled = excluded.sync_enabled,
                  last_error = NULL"#,
         )
         .bind(user_id)
         .bind(google_sub)
         .bind(email)
         .bind(credentials_encrypted)
+        .bind(sync_flag)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -778,7 +797,8 @@ impl Database {
                 token_type = excluded.token_type,
                 scope = excluded.scope,
                 expires_at = excluded.expires_at,
-                updated_at = excluded.updated_at"#,
+                updated_at = excluded.updated_at,
+                last_error = NULL"#,
         )
         .bind(session_id)
         .bind(access_token_encrypted)
@@ -791,6 +811,29 @@ impl Database {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn update_google_access_token_if_matching(
+        &self,
+        session_id: &str,
+        expected_refresh_token_encrypted: &str,
+        new_access_token_encrypted: &str,
+        new_expires_at: &str,
+    ) -> Result<bool, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"UPDATE google_connections
+               SET access_token_encrypted = ?, expires_at = ?, updated_at = ?
+               WHERE session_id = ? AND refresh_token_encrypted = ?"#,
+        )
+        .bind(new_access_token_encrypted)
+        .bind(new_expires_at)
+        .bind(&now)
+        .bind(session_id)
+        .bind(expected_refresh_token_encrypted)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn delete_google_connection(&self, session_id: &str) -> Result<(), DbError> {
@@ -821,6 +864,83 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn list_all_google_sessions(
+        &self,
+    ) -> Result<Vec<(Session, GoogleConnection)>, DbError> {
+        let sessions = sqlx::query_as::<_, Session>(
+            r#"SELECT s.* FROM sessions s
+               INNER JOIN google_connections g ON g.session_id = s.id
+               ORDER BY s.created_at ASC"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            if let Some(conn) = self.get_google_connection(&s.id).await? {
+                out.push((s, conn));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_unmigrated_google_sessions(
+        &self,
+        cutoff_iso: Option<&str>,
+    ) -> Result<Vec<(Session, GoogleConnection)>, DbError> {
+        let cutoff_utc = cutoff_iso
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+
+        let sessions = sqlx::query_as::<_, Session>(
+            r#"SELECT s.* FROM sessions s
+               INNER JOIN google_connections g ON g.session_id = s.id
+               ORDER BY s.created_at ASC"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::new();
+        for s in sessions {
+            let needs_migration = if s.status != STATUS_ACTIVE
+                || s.last_sync_status.as_deref() != Some("ok")
+            {
+                true
+            } else if let Some(cutoff) = cutoff_utc {
+                let last_sync_after_cutoff = s
+                    .last_sync_at
+                    .as_deref()
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    .is_some_and(|dt| dt.with_timezone(&Utc) >= cutoff);
+
+                if !last_sync_after_cutoff {
+                    true
+                } else {
+                    let runs = self.get_sync_runs(&s.id, 20).await?;
+                    !runs.iter().any(|r| {
+                        r.ok != 0
+                            && r.finished_at
+                                .as_deref()
+                                .or(Some(r.started_at.as_str()))
+                                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                                .is_some_and(|dt| dt.with_timezone(&Utc) >= cutoff)
+                    })
+                }
+            } else {
+                false
+            };
+
+            if needs_migration {
+                if let Some(conn) = self.get_google_connection(&s.id).await? {
+                    out.push((s, conn));
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub async fn list_google_event_links(

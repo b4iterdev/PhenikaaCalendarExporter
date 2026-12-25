@@ -1,6 +1,6 @@
 use crate::crypto::TokenVault;
 use crate::db::{Database, GoogleConnection};
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Utc, Weekday};
 use phenikaa_core::crypto::TIMEZONE;
 use phenikaa_core::models::{clean_html_breaks, normalize_events, CalendarEvent};
 use serde::Serialize;
@@ -15,8 +15,96 @@ pub const CALENDARS_URL: &str = "https://www.googleapis.com/calendar/v3/calendar
 pub const APP_CALENDAR_SUMMARY: &str = "Phenikaa Learning Calendar";
 pub const APP_CREATED_SCOPE: &str = "https://www.googleapis.com/auth/calendar.app.created";
 pub const APP_PRIVATE_KEY: &str = "phenikaaCalendarSourceKey";
+pub const MIGRATION_NOTICE_KEY_PREFIX: &str = "phenikaa:notice:eduone-migration:";
+pub const MIGRATION_NOTICE_SUMMARY: &str =
+    "[KHẨN CẤP] Cập nhật đăng nhập hệ thống lịch học EduOne mới";
+pub const TEST_EVENT_SOURCE_KEY: &str = "phenikaa:notice:test-event:dec-01";
+pub const TEST_EVENT_SUMMARY: &str = "[TEST] Kiểm tra đồng bộ Phenikaa Calendar";
+pub const TEST_EVENT_DESCRIPTION: &str =
+    "Sự kiện thử nghiệm lúc 00:00 ngày 01/12 để kiểm tra kết nối đồng bộ Google Calendar từ Phenikaa Calendar.";
 pub const SYNC_ERROR_ALERT_SOURCE_KEY: &str = "phenikaa:alert:sync_error";
 pub const SYNC_ERROR_ALERT_SUMMARY: &str = "Phenikaa Calendar Sync Error — Action Required";
+
+pub fn build_test_event_body(date: NaiveDate) -> serde_json::Value {
+    let date_str = date.format("%Y-%m-%d").to_string();
+    serde_json::json!({
+        "summary": TEST_EVENT_SUMMARY,
+        "description": TEST_EVENT_DESCRIPTION,
+        "start": {
+            "dateTime": format!("{date_str}T00:00:00"),
+            "timeZone": TIMEZONE
+        },
+        "end": {
+            "dateTime": format!("{date_str}T00:30:00"),
+            "timeZone": TIMEZONE
+        },
+        "extendedProperties": {
+            "private": {
+                APP_PRIVATE_KEY: TEST_EVENT_SOURCE_KEY
+            }
+        }
+    })
+}
+
+pub fn validate_notice_site_url(site_url: &str) -> Result<String, GoogleError> {
+    let trimmed = site_url.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    {
+        return Err(GoogleError::Api(
+            "site_url must be a valid http:// or https:// URL".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| GoogleError::Api("site_url is not a valid URL".into()))?;
+    if parsed.host_str().is_none() {
+        return Err(GoogleError::Api("site_url is missing a host".into()));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn migration_notice_description(site_url: &str) -> String {
+    let url = site_url.trim().trim_end_matches('/');
+    format!(
+        "THÔNG BÁO QUAN TRỌNG:\n\
+Thông báo này chỉ dành cho các bạn vẫn muốn tiếp tục sử dụng dịch vụ tự động đồng bộ lịch học. \
+Nếu bạn không còn nhu cầu sử dụng, xin lưu ý rằng hệ thống QLDT cũ đã ngừng hoạt động và lịch Google Calendar hiện tại sẽ KHÔNG còn tự động cập nhật nữa — vui lòng tự theo dõi nếu lịch học có thay đổi.\n\n\
+HƯỚNG DẪN CHUYỂN SANG HỆ THỐNG EDUONE MỚI:\n\
+1. Truy cập trang web mới tại: {url}\n\
+2. Xóa phiên lịch học Google Calendar hiện tại của bạn (vào Dashboard / Cài đặt và xóa phiên cũ).\n\
+3. Tại mục \"Kết nối tài khoản EduOne\" (chọn Email & Mật khẩu, Bookmarklet (1-click), hoặc Token / .auth.json):\n\
+   - Email sinh viên EduOne: 22010xxx@st.phenikaa-uni.edu.vn\n\
+   - Mật khẩu EduOne: ••••••••••••\n\
+   - Nhấn \"Đăng nhập & đồng bộ\"\n\
+4. Kiểm tra lại mục Google Calendar để đảm bảo trạng thái là \"Đã kết nối Google Calendar\".\n\n\
+Mọi thắc mắc cần hỗ trợ, vui lòng liên hệ Thịnh hoặc Thái."
+    )
+}
+
+pub fn build_migration_notice_event_body(
+    date: NaiveDate,
+    source_key: &str,
+    site_url: &str,
+) -> serde_json::Value {
+    let date_str = date.format("%Y-%m-%d").to_string();
+    serde_json::json!({
+        "summary": MIGRATION_NOTICE_SUMMARY,
+        "description": migration_notice_description(site_url),
+        "start": {
+            "dateTime": format!("{date_str}T22:00:00"),
+            "timeZone": TIMEZONE
+        },
+        "end": {
+            "dateTime": format!("{date_str}T22:30:00"),
+            "timeZone": TIMEZONE
+        },
+        "extendedProperties": {
+            "private": {
+                APP_PRIVATE_KEY: source_key
+            }
+        }
+    })
+}
 
 #[derive(Error, Debug)]
 pub enum GoogleError {
@@ -85,6 +173,86 @@ pub fn authorization_url(config: &GoogleOAuthConfig, state: &str) -> String {
         .append_pair("access_type", "offline")
         .append_pair("prompt", "consent");
     url.to_string()
+}
+
+pub fn has_calendar_scope(scope: &str) -> bool {
+    scope.split_whitespace().any(|tok| tok == APP_CREATED_SCOPE)
+}
+
+#[derive(Clone, Debug)]
+pub struct GrantTokens {
+    pub access_token_encrypted: String,
+    pub refresh_token_encrypted: String,
+    pub scope: String,
+    pub expires_at: String,
+}
+
+pub fn extract_grant_tokens(vault: &TokenVault, credentials_encrypted: &str) -> Option<GrantTokens> {
+    let raw = vault.decrypt(credentials_encrypted).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let access_enc = val.get("access_token_encrypted")?.as_str()?.trim();
+    if access_enc.is_empty() {
+        return None;
+    }
+    let access_plain = vault.decrypt(access_enc).ok()?;
+    if access_plain.trim().is_empty() {
+        return None;
+    }
+    let refresh_enc = val
+        .get("refresh_token_encrypted")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && vault.decrypt(s).is_ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| vault.encrypt(""));
+    let scope = val
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let expires_at = val
+        .get("expires_at")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    Some(GrantTokens {
+        access_token_encrypted: access_enc.to_string(),
+        refresh_token_encrypted: refresh_enc,
+        scope,
+        expires_at,
+    })
+}
+
+pub async fn link_google_grant_to_session(
+    database: &Database,
+    vault: &TokenVault,
+    owner_user_id: i64,
+    session_id: &str,
+) -> Result<bool, GoogleError> {
+    let Some(grant) = database.get_google_user_grant(owner_user_id).await? else {
+        return Ok(false);
+    };
+    if grant.sync_enabled == 0 {
+        return Ok(false);
+    }
+    let Some(tokens) = extract_grant_tokens(vault, &grant.credentials_encrypted) else {
+        return Ok(false);
+    };
+    if !has_calendar_scope(&tokens.scope) {
+        return Ok(false);
+    }
+    database
+        .upsert_google_connection(
+            session_id,
+            &tokens.access_token_encrypted,
+            &tokens.refresh_token_encrypted,
+            "Bearer",
+            &tokens.scope,
+            &tokens.expires_at,
+        )
+        .await?;
+    Ok(true)
 }
 
 pub fn source_key(event: &CalendarEvent) -> String {
@@ -217,6 +385,7 @@ pub struct GoogleCalendarService {
     pub vault: TokenVault,
     pub client: reqwest::Client,
     pub calendars_base_url: String,
+    pub revoke_url: String,
 }
 
 impl GoogleCalendarService {
@@ -232,6 +401,7 @@ impl GoogleCalendarService {
             vault,
             client,
             calendars_base_url: CALENDARS_URL.to_string(),
+            revoke_url: REVOKE_URL.to_string(),
         }
     }
 
@@ -251,13 +421,40 @@ impl GoogleCalendarService {
             if let Some(tok) = token_to_revoke {
                 let _ = self
                     .client
-                    .post(REVOKE_URL)
+                    .post(&self.revoke_url)
                     .form(&[("token", tok.as_str())])
                     .send()
                     .await;
             }
         }
         self.database.delete_google_connection(session_id).await?;
+        Ok(())
+    }
+
+    pub async fn revoke_user_grant(&self, owner_user_id: i64) -> Result<(), GoogleError> {
+        if let Some(grant) = self.database.get_google_user_grant(owner_user_id).await? {
+            if let Some(tokens) = extract_grant_tokens(&self.vault, &grant.credentials_encrypted) {
+                let token_to_revoke = self
+                    .vault
+                    .decrypt(&tokens.refresh_token_encrypted)
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        self.vault
+                            .decrypt(&tokens.access_token_encrypted)
+                            .ok()
+                            .filter(|t| !t.trim().is_empty())
+                    });
+                if let Some(tok) = token_to_revoke {
+                    let _ = self
+                        .client
+                        .post(&self.revoke_url)
+                        .form(&[("token", tok.as_str())])
+                        .send()
+                        .await;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -294,6 +491,11 @@ impl GoogleCalendarService {
 
     pub fn with_calendars_url(mut self, url: String) -> Self {
         self.calendars_base_url = url;
+        self
+    }
+
+    pub fn with_revoke_url(mut self, url: String) -> Self {
+        self.revoke_url = url;
         self
     }
 
@@ -366,6 +568,11 @@ impl GoogleCalendarService {
 
         // Refresh token
         let refresh_token = self.vault.decrypt(&conn.refresh_token_encrypted)?;
+        if refresh_token.trim().is_empty() {
+            return Err(GoogleError::Api(
+                "missing refresh token; please reconnect Google Calendar".into(),
+            ));
+        }
         let params: [(&str, &str); 4] = [
             ("client_id", self.config.client_id.as_str()),
             ("client_secret", self.config.client_secret.as_str()),
@@ -394,12 +601,10 @@ impl GoogleCalendarService {
 
         let access_enc = self.vault.encrypt(new_access);
         self.database
-            .upsert_google_connection(
+            .update_google_access_token_if_matching(
                 session_id,
-                &access_enc,
                 &conn.refresh_token_encrypted,
-                "Bearer",
-                &conn.scope,
+                &access_enc,
                 &expires_at,
             )
             .await?;
@@ -671,6 +876,307 @@ impl GoogleCalendarService {
             created,
             updated,
             deleted,
+            detail,
+        })
+    }
+
+    pub async fn upsert_migration_notice_events(
+        &self,
+        session_id: &str,
+        friday: NaiveDate,
+        site_url: &str,
+    ) -> Result<GoogleSyncResult, GoogleError> {
+        if friday.weekday() != Weekday::Fri {
+            return Err(GoogleError::Api(format!(
+                "expected a Friday date for migration notice, got {} ({:?})",
+                friday.format("%Y-%m-%d"),
+                friday.weekday()
+            )));
+        }
+        let clean_url = validate_notice_site_url(site_url)?;
+
+        let conn = match self.database.get_google_connection(session_id).await? {
+            Some(c) => c,
+            None => {
+                return Ok(GoogleSyncResult {
+                    attempted: false,
+                    ok: true,
+                    detail: "Google Calendar is not connected".into(),
+                    ..Default::default()
+                });
+            }
+        };
+
+        let access_token = self.get_valid_access_token(session_id, &conn).await?;
+        let calendar_id = self
+            .ensure_app_calendar(session_id, &access_token, &conn)
+            .await?;
+
+        let links = self
+            .database
+            .list_google_event_links(session_id, &calendar_id)
+            .await?;
+        let links_map: HashMap<String, String> = links
+            .into_iter()
+            .map(|l| (l.source_key, l.google_event_id))
+            .collect();
+
+        let events_url = format!(
+            "{}/{}/events",
+            self.calendars_base_url,
+            encode_path_segment(&calendar_id)
+        );
+
+        let slots = [
+            ("fri", friday),
+            ("sat", friday + Duration::days(1)),
+            ("sun", friday + Duration::days(2)),
+        ];
+
+        let mut created = 0;
+        let mut updated = 0;
+        let mut failed = 0;
+
+        for (day_tag, date) in slots {
+            let key = format!("{MIGRATION_NOTICE_KEY_PREFIX}{day_tag}");
+            let date_str = date.format("%Y-%m-%d").to_string();
+            let body = build_migration_notice_event_body(date, &key, &clean_url);
+
+            if let Some(event_id) = links_map.get(&key) {
+                let event_url = format!("{events_url}/{}", encode_path_segment(event_id));
+                let res = self
+                    .client
+                    .put(&event_url)
+                    .bearer_auth(&access_token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                if res.status().is_success() {
+                    self.database
+                        .upsert_google_event_link(
+                            session_id,
+                            &key,
+                            event_id,
+                            &calendar_id,
+                            Some(&date_str),
+                        )
+                        .await?;
+                    updated += 1;
+                } else if res.status().as_u16() == 404 {
+                    let post_res = self
+                        .client
+                        .post(&events_url)
+                        .bearer_auth(&access_token)
+                        .json(&body)
+                        .send()
+                        .await?;
+                    if post_res.status().is_success() {
+                        let inserted: serde_json::Value = post_res.json().await?;
+                        if let Some(new_id) = inserted["id"].as_str() {
+                            self.database
+                                .upsert_google_event_link(
+                                    session_id,
+                                    &key,
+                                    new_id,
+                                    &calendar_id,
+                                    Some(&date_str),
+                                )
+                                .await?;
+                            created += 1;
+                        } else {
+                            failed += 1;
+                        }
+                    } else {
+                        failed += 1;
+                    }
+                } else {
+                    failed += 1;
+                }
+            } else {
+                let post_res = self
+                    .client
+                    .post(&events_url)
+                    .bearer_auth(&access_token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                if post_res.status().is_success() {
+                    let inserted: serde_json::Value = post_res.json().await?;
+                    if let Some(new_id) = inserted["id"].as_str() {
+                        self.database
+                            .upsert_google_event_link(
+                                session_id,
+                                &key,
+                                new_id,
+                                &calendar_id,
+                                Some(&date_str),
+                            )
+                            .await?;
+                        created += 1;
+                    } else {
+                        failed += 1;
+                    }
+                } else {
+                    failed += 1;
+                }
+            }
+        }
+
+        if failed > 0 {
+            return Err(GoogleError::Api(format!(
+                "migration notice had {failed} failed operation(s) (created {created}, updated {updated})"
+            )));
+        }
+
+        let detail = format!(
+            "Migration notice upserted (created {created}, updated {updated})"
+        );
+        Ok(GoogleSyncResult {
+            attempted: true,
+            ok: true,
+            created,
+            updated,
+            deleted: 0,
+            detail,
+        })
+    }
+
+    pub async fn upsert_test_event(
+        &self,
+        session_id: &str,
+        date: NaiveDate,
+    ) -> Result<GoogleSyncResult, GoogleError> {
+        let conn = match self.database.get_google_connection(session_id).await? {
+            Some(c) => c,
+            None => {
+                return Ok(GoogleSyncResult {
+                    attempted: false,
+                    ok: true,
+                    detail: "Google Calendar is not connected".into(),
+                    ..Default::default()
+                });
+            }
+        };
+
+        let access_token = self.get_valid_access_token(session_id, &conn).await?;
+        let calendar_id = self
+            .ensure_app_calendar(session_id, &access_token, &conn)
+            .await?;
+
+        let links = self
+            .database
+            .list_google_event_links(session_id, &calendar_id)
+            .await?;
+        let existing_id = links
+            .into_iter()
+            .find(|l| l.source_key == TEST_EVENT_SOURCE_KEY)
+            .map(|l| l.google_event_id);
+
+        let events_url = format!(
+            "{}/{}/events",
+            self.calendars_base_url,
+            encode_path_segment(&calendar_id)
+        );
+        let date_str = date.format("%Y-%m-%d").to_string();
+        let body = build_test_event_body(date);
+
+        let mut created = 0;
+        let mut updated = 0;
+
+        if let Some(event_id) = existing_id {
+            let event_url = format!("{events_url}/{}", encode_path_segment(&event_id));
+            let res = self
+                .client
+                .put(&event_url)
+                .bearer_auth(&access_token)
+                .json(&body)
+                .send()
+                .await?;
+            if res.status().is_success() {
+                self.database
+                    .upsert_google_event_link(
+                        session_id,
+                        TEST_EVENT_SOURCE_KEY,
+                        &event_id,
+                        &calendar_id,
+                        Some(&date_str),
+                    )
+                    .await?;
+                updated = 1;
+            } else if res.status().as_u16() == 404 {
+                let post_res = self
+                    .client
+                    .post(&events_url)
+                    .bearer_auth(&access_token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                if !post_res.status().is_success() {
+                    let status = post_res.status().as_u16();
+                    let err_body = post_res.text().await.unwrap_or_default();
+                    return Err(GoogleError::Api(format!(
+                        "test event re-insert failed (HTTP {status}): {err_body}"
+                    )));
+                }
+                let inserted: serde_json::Value = post_res.json().await?;
+                let new_id = inserted["id"]
+                    .as_str()
+                    .ok_or_else(|| GoogleError::Api("missing event id in response".into()))?;
+                self.database
+                    .upsert_google_event_link(
+                        session_id,
+                        TEST_EVENT_SOURCE_KEY,
+                        new_id,
+                        &calendar_id,
+                        Some(&date_str),
+                    )
+                    .await?;
+                created = 1;
+            } else {
+                let status = res.status().as_u16();
+                let err_body = res.text().await.unwrap_or_default();
+                return Err(GoogleError::Api(format!(
+                    "test event update failed (HTTP {status}): {err_body}"
+                )));
+            }
+        } else {
+            let post_res = self
+                .client
+                .post(&events_url)
+                .bearer_auth(&access_token)
+                .json(&body)
+                .send()
+                .await?;
+            if !post_res.status().is_success() {
+                let status = post_res.status().as_u16();
+                let err_body = post_res.text().await.unwrap_or_default();
+                return Err(GoogleError::Api(format!(
+                    "test event insert failed (HTTP {status}): {err_body}"
+                )));
+            }
+            let inserted: serde_json::Value = post_res.json().await?;
+            let new_id = inserted["id"]
+                .as_str()
+                .ok_or_else(|| GoogleError::Api("missing event id in response".into()))?;
+            self.database
+                .upsert_google_event_link(
+                    session_id,
+                    TEST_EVENT_SOURCE_KEY,
+                    new_id,
+                    &calendar_id,
+                    Some(&date_str),
+                )
+                .await?;
+            created = 1;
+        }
+
+        let detail = format!("Test event upserted (created {created}, updated {updated})");
+        Ok(GoogleSyncResult {
+            attempted: true,
+            ok: true,
+            created,
+            updated,
+            deleted: 0,
             detail,
         })
     }

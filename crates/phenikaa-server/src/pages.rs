@@ -47,6 +47,7 @@ pub fn render_dashboard_page(
     views: &[DashboardSessionView],
     google_oauth_configured: bool,
     default_sync_hours: f64,
+    is_authenticated: bool,
 ) -> String {
     let vi = lang.is_vi();
     let (def_start, def_end) = rolling_window_range(None);
@@ -89,9 +90,9 @@ pub fn render_dashboard_page(
     let lbl_from = if vi { "Từ ngày" } else { "From" };
     let lbl_to = if vi { "Đến ngày" } else { "To" };
     let schedule_note = if vi {
-        "Tự động đồng bộ lúc 05:00 ICT mỗi ngày"
+        "Tự động đồng bộ lúc 22:00 ICT mỗi ngày"
     } else {
-        "Auto-syncs daily at 05:00 ICT"
+        "Auto-syncs daily at 22:00 ICT"
     };
     let rolling_create_note = if vi {
         format!("Mặc định tự động trượt 5 tháng tới ({def_start_s} → {def_end_s}), tự dịch +1 ngày mỗi ngày mà không xóa lịch cũ. Để trống để dùng chế độ tự động.")
@@ -769,13 +770,14 @@ pub fn render_dashboard_page(
         msg_err_js = serde_json::to_string(msg_err_generic).unwrap(),
     );
 
-    render_layout(title, "dashboard", lang, "/dashboard", &main_html)
+    render_layout(title, "dashboard", lang, "/dashboard", is_authenticated, &main_html)
 }
 
 pub fn render_developers_page(
     lang: Lang,
     tokens: &[ApiToken],
     sample_session_id: Option<&str>,
+    is_authenticated: bool,
 ) -> String {
     let vi = lang.is_vi();
     let title = if vi { "Cổng nhà phát triển" } else { "Developer Portal" };
@@ -1270,7 +1272,7 @@ pub fn render_developers_page(
         revoke_lbl_js = serde_json::to_string(tok_revoke_btn).unwrap(),
     );
 
-    render_layout(title, "developers", lang, "/developers", &main_html)
+    render_layout(title, "developers", lang, "/developers", is_authenticated, &main_html)
 }
 
 pub fn render_settings_page(
@@ -1278,6 +1280,7 @@ pub fn render_settings_page(
     config: &ServerConfig,
     sessions: &[Session],
     has_google_calendar: bool,
+    is_authenticated: bool,
 ) -> String {
     let vi = lang.is_vi();
     let title = if vi { "Cài đặt" } else { "Settings" };
@@ -1314,9 +1317,9 @@ pub fn render_settings_page(
 
     let auth_mode = escape_html(&config.auth_mode);
     let interval_str = if vi {
-        "05:00 ICT mỗi ngày"
+        "22:00 ICT mỗi ngày"
     } else {
-        "Daily at 05:00 ICT"
+        "Daily at 22:00 ICT"
     };
     let google_status = if config.google_oauth_configured() {
         if vi { "Đã cấu hình" } else { "Configured" }
@@ -1408,6 +1411,31 @@ pub fn render_settings_page(
         ""
     };
 
+    let logout_section = if is_authenticated {
+        let signout_title = if vi { "Phiên đăng nhập" } else { "Sign-in session" };
+        let signout_copy = if vi {
+            "Đăng xuất khỏi trình duyệt này. Phiên đồng bộ tự động và lịch Google của bạn vẫn tiếp tục hoạt động bình thường."
+        } else {
+            "Sign out from this browser. Your scheduled sync sessions and Google Calendar connection will keep running."
+        };
+        let signout_btn = if vi { "Đăng xuất" } else { "Log out" };
+        format!(
+            r#"  <!-- Sign-in Session -->
+  <section class="rounded-2xl bg-card p-6 hairline-border flex flex-wrap items-center justify-between gap-4">
+    <div class="space-y-1">
+      <h2 class="text-lg font-medium text-foreground">{signout_title}</h2>
+      <p class="max-w-2xl text-sm leading-6 text-secondary">{signout_copy}</p>
+    </div>
+    <form method="post" action="/auth/logout">
+      <button type="submit" class="btn-quiet">{signout_btn}</button>
+    </form>
+  </section>
+"#
+        )
+    } else {
+        String::new()
+    };
+
     let main_html = format!(
         r#"<div class="container-shell py-10 sm:py-14 space-y-8">
   <div class="space-y-2">
@@ -1472,6 +1500,7 @@ pub fn render_settings_page(
     </div>
   </section>
 
+  {logout_section}
   <!-- Danger Zone -->
   <section class="rounded-2xl border border-[#DC2626]/25 bg-card p-6 space-y-5">
     <div class="space-y-1.5">
@@ -1508,10 +1537,15 @@ pub fn render_settings_page(
 </script>"#
     );
 
-    render_layout(title, "settings", lang, "/settings", &main_html)
+    render_layout(title, "settings", lang, "/settings", is_authenticated, &main_html)
 }
 
-pub fn render_login_portal_page(lang: Lang, session_id: &str, session_label: &str) -> String {
+pub fn render_login_portal_page(
+    lang: Lang,
+    session_id: &str,
+    session_label: &str,
+    is_authenticated: bool,
+) -> String {
     let vi = lang.is_vi();
     let sid = escape_html(session_id);
     let slabel = escape_html(session_label);
@@ -1709,5 +1743,12 @@ pub fn render_login_portal_page(lang: Lang, session_id: &str, session_label: &st
         status_done_js = serde_json::to_string(status_done).unwrap(),
     );
 
-    render_layout(title, "dashboard", lang, &format!("/sessions/{sid}/login"), &main_html)
+    render_layout(
+        title,
+        "dashboard",
+        lang,
+        &format!("/sessions/{sid}/login"),
+        is_authenticated,
+        &main_html,
+    )
 }

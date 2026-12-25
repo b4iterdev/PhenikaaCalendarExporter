@@ -4,7 +4,7 @@ use crate::db::{Database, Session};
 use crate::google::{GoogleCalendarService, SYNC_ERROR_ALERT_SUMMARY};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 
-pub const DAILY_SYNC_HOUR_ICT: u32 = 5;
+pub const DAILY_SYNC_HOUR_ICT: u32 = 22;
 pub const ALERT_NIGHT_START_HOUR_ICT: u32 = 19;
 pub const ALERT_NIGHT_END_HOUR_ICT: u32 = 23;
 
@@ -31,21 +31,21 @@ pub fn sync_error_alert_window(now_utc: DateTime<Utc>) -> (NaiveDateTime, NaiveD
     (start, end)
 }
 
-/// Returns the most recent 05:00:00 ICT (UTC+7) schedule slot at or before `now_utc`.
+/// Returns the most recent 22:00:00 ICT (UTC+7) schedule slot at or before `now_utc`.
 pub fn latest_daily_sync_slot(now_utc: DateTime<Utc>) -> DateTime<Utc> {
     let ict = FixedOffset::east_opt(7 * 3600).expect("valid +07:00 offset");
     let now_ict = now_utc.with_timezone(&ict);
-    let today_5am = now_ict
+    let today_sync = now_ict
         .date_naive()
         .and_hms_opt(DAILY_SYNC_HOUR_ICT, 0, 0)
-        .expect("valid 05:00:00")
+        .expect("valid 22:00:00")
         .and_local_timezone(ict)
         .single()
         .expect("unambiguous fixed offset");
-    let slot = if now_ict >= today_5am {
-        today_5am
+    let slot = if now_ict >= today_sync {
+        today_sync
     } else {
-        today_5am - chrono::Duration::days(1)
+        today_sync - chrono::Duration::days(1)
     };
     slot.with_timezone(&Utc)
 }
@@ -1011,5 +1011,31 @@ mod tests {
         .await;
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].id.as_deref(), Some("active-2"));
+    }
+
+    #[test]
+    fn test_latest_daily_sync_slot_at_22_ict() {
+        assert_eq!(DAILY_SYNC_HOUR_ICT, 22);
+
+        // 2026-12-24 21:59:59 ICT == 2026-12-24 14:59:59 UTC -> previous day 22:00 ICT (2026-12-23 15:00:00 UTC)
+        let before = DateTime::parse_from_rfc3339("2026-12-24T14:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let expected_prev = DateTime::parse_from_rfc3339("2026-12-23T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(latest_daily_sync_slot(before), expected_prev);
+
+        // 2026-12-24 22:00:00 ICT == 2026-12-24 15:00:00 UTC -> same day 22:00 ICT (2026-12-24 15:00:00 UTC)
+        let exact = DateTime::parse_from_rfc3339("2026-12-24T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(latest_daily_sync_slot(exact), exact);
+
+        // 2026-12-24 23:30:00 ICT == 2026-12-24 16:30:00 UTC -> same day 22:00 ICT (2026-12-24 15:00:00 UTC)
+        let after = DateTime::parse_from_rfc3339("2026-12-24T16:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(latest_daily_sync_slot(after), exact);
     }
 }
