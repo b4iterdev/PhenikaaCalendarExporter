@@ -15,6 +15,6 @@ pub use crypto::{
     PORTAL_BASE_URL, PROFILE_INFOS_API_PATH, PROFILE_TYPE, STUDY_MERGE_GAP_MINUTES, TIMEZONE,
     USERS_ME_API_PATH,
 };
-pub use ics::{generate_ics, write_ics};
+pub use ics::{generate_ics, generate_ics_with_alerts, write_ics, IcsAlertEvent};
 pub use models::{clean_html_breaks, normalize_events, CalendarEvent, ExportSummary};
 pub use xlsx::{generate_xlsx_bytes, write_xlsx};

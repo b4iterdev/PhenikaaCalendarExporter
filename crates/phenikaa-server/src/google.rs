@@ -1,6 +1,6 @@
 use crate::crypto::TokenVault;
 use crate::db::{Database, GoogleConnection};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc, Weekday};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Utc, Weekday};
 use phenikaa_core::crypto::TIMEZONE;
 use phenikaa_core::models::{clean_html_breaks, normalize_events, CalendarEvent};
 use serde::Serialize;
@@ -22,6 +22,8 @@ pub const TEST_EVENT_SOURCE_KEY: &str = "phenikaa:notice:test-event:dec-01";
 pub const TEST_EVENT_SUMMARY: &str = "[TEST] Kiểm tra đồng bộ Phenikaa Calendar";
 pub const TEST_EVENT_DESCRIPTION: &str =
     "Sự kiện thử nghiệm lúc 00:00 ngày 01/12 để kiểm tra kết nối đồng bộ Google Calendar từ Phenikaa Calendar.";
+pub const SYNC_ERROR_ALERT_SOURCE_KEY: &str = "phenikaa:alert:sync_error";
+pub const SYNC_ERROR_ALERT_SUMMARY: &str = "Phenikaa Calendar Sync Error — Action Required";
 
 pub fn build_test_event_body(date: NaiveDate) -> serde_json::Value {
     let date_str = date.format("%Y-%m-%d").to_string();
@@ -337,6 +339,41 @@ pub fn google_event_body(event: &CalendarEvent) -> serde_json::Value {
         "end": {
             "dateTime": end_dt,
             "timeZone": TIMEZONE
+        }
+    })
+}
+
+pub fn google_sync_error_alert_body(
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    summary: &str,
+    location: &str,
+    description: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "summary": summary,
+        "location": location,
+        "description": description,
+        "transparency": "transparent",
+        "reminders": {
+            "useDefault": false,
+            "overrides": [
+                { "method": "popup", "minutes": 30 },
+                { "method": "popup", "minutes": 0 }
+            ]
+        },
+        "start": {
+            "dateTime": start.format("%Y-%m-%dT%H:%M:%S").to_string(),
+            "timeZone": TIMEZONE
+        },
+        "end": {
+            "dateTime": end.format("%Y-%m-%dT%H:%M:%S").to_string(),
+            "timeZone": TIMEZONE
+        },
+        "extendedProperties": {
+            "private": {
+                APP_PRIVATE_KEY: SYNC_ERROR_ALERT_SOURCE_KEY
+            }
         }
     })
 }
@@ -783,7 +820,10 @@ impl GoogleCalendarService {
         // links whose event_date is unknown so advancing the rolling window never deletes history.
         for (key, (event_id, existing_date)) in &links_map {
             if !desired.contains_key(key) {
-                if let Some((win_start, win_end)) = window {
+                // The sync-error alert is transient: always remove it on a successful sync,
+                // regardless of the rolling window.
+                let is_alert = key == SYNC_ERROR_ALERT_SOURCE_KEY;
+                if let (false, Some((win_start, win_end))) = (is_alert, window) {
                     let in_window = existing_date
                         .as_deref()
                         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
@@ -1139,6 +1179,138 @@ impl GoogleCalendarService {
             deleted: 0,
             detail,
         })
+    }
+
+    pub async fn upsert_sync_error_alert(
+        &self,
+        session_id: &str,
+        start: NaiveDateTime,
+        end: NaiveDateTime,
+        summary: &str,
+        location: &str,
+        description: &str,
+    ) -> Result<bool, GoogleError> {
+        let Some(conn) = self.database.get_google_connection(session_id).await? else {
+            return Ok(false);
+        };
+
+        let access_token = match self.get_valid_access_token(session_id, &conn).await {
+            Ok(tok) => tok,
+            Err(e) => {
+                let err_msg = format!("auth error: {e}");
+                self.database
+                    .set_google_connection_error(session_id, Some(&err_msg))
+                    .await?;
+                return Err(e);
+            }
+        };
+
+        let calendar_id = self.ensure_app_calendar(session_id, &access_token, &conn).await?;
+        let body = google_sync_error_alert_body(start, end, summary, location, description);
+        let links = self.database.list_google_event_links(session_id, &calendar_id).await?;
+        let existing_event_id = links
+            .into_iter()
+            .find(|l| l.source_key == SYNC_ERROR_ALERT_SOURCE_KEY)
+            .map(|l| l.google_event_id);
+
+        let events_url = format!(
+            "{}/{}/events",
+            self.calendars_base_url,
+            encode_path_segment(&calendar_id)
+        );
+
+        if let Some(event_id) = existing_event_id {
+            let event_url = format!("{events_url}/{}", encode_path_segment(&event_id));
+            let res = self
+                .client
+                .put(&event_url)
+                .bearer_auth(&access_token)
+                .json(&body)
+                .send()
+                .await?;
+            if res.status().is_success() {
+                return Ok(true);
+            }
+            if !matches!(res.status().as_u16(), 404 | 410) {
+                let status = res.status().as_u16();
+                let resp_body = res.text().await.unwrap_or_default();
+                return Err(GoogleError::Api(format!(
+                    "failed to update sync error alert event (HTTP {status}): {resp_body}"
+                )));
+            }
+        }
+
+        let post_res = self
+            .client
+            .post(&events_url)
+            .bearer_auth(&access_token)
+            .json(&body)
+            .send()
+            .await?;
+        if !post_res.status().is_success() {
+            let status = post_res.status().as_u16();
+            let resp_body = post_res.text().await.unwrap_or_default();
+            return Err(GoogleError::Api(format!(
+                "failed to create sync error alert event (HTTP {status}): {resp_body}"
+            )));
+        }
+
+        let inserted: serde_json::Value = post_res.json().await?;
+        let new_id = inserted["id"]
+            .as_str()
+            .ok_or_else(|| GoogleError::Api("missing alert event id in response".into()))?;
+        self.database
+            .upsert_google_event_link(
+                session_id,
+                SYNC_ERROR_ALERT_SOURCE_KEY,
+                new_id,
+                &calendar_id,
+                Some(&start.date().format("%Y-%m-%d").to_string()),
+            )
+            .await?;
+        Ok(true)
+    }
+
+    pub async fn clear_sync_error_alert(&self, session_id: &str) -> Result<bool, GoogleError> {
+        let Some(conn) = self.database.get_google_connection(session_id).await? else {
+            return Ok(false);
+        };
+        let Some(ref calendar_id) = conn.calendar_id else {
+            return Ok(false);
+        };
+        let links = self.database.list_google_event_links(session_id, calendar_id).await?;
+        let Some(event_id) = links
+            .into_iter()
+            .find(|l| l.source_key == SYNC_ERROR_ALERT_SOURCE_KEY)
+            .map(|l| l.google_event_id)
+        else {
+            return Ok(false);
+        };
+
+        let access_token = self.get_valid_access_token(session_id, &conn).await?;
+        let event_url = format!(
+            "{}/{}/events/{}",
+            self.calendars_base_url,
+            encode_path_segment(calendar_id),
+            encode_path_segment(&event_id)
+        );
+        let del_res = self
+            .client
+            .delete(&event_url)
+            .bearer_auth(&access_token)
+            .send()
+            .await?;
+        if del_res.status().is_success() || matches!(del_res.status().as_u16(), 404 | 410) {
+            self.database
+                .delete_google_event_link(session_id, SYNC_ERROR_ALERT_SOURCE_KEY, calendar_id)
+                .await?;
+            return Ok(true);
+        }
+        let status = del_res.status().as_u16();
+        let resp_body = del_res.text().await.unwrap_or_default();
+        Err(GoogleError::Api(format!(
+            "failed to delete sync error alert event (HTTP {status}): {resp_body}"
+        )))
     }
 }
 

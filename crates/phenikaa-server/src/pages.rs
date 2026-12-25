@@ -99,6 +99,16 @@ pub fn render_dashboard_page(
     } else {
         format!("Defaults to a rolling 5-month forward window ({def_start_s} → {def_end_s}) that advances daily without deleting past events. Leave dates blank for auto-rolling.")
     };
+    let lbl_notify_err = if vi {
+        "Cảnh báo trên lịch khi đồng bộ lỗi"
+    } else {
+        "Nightly calendar alert on sync error"
+    };
+    let desc_notify_err = if vi {
+        "Nếu đồng bộ tự động gặp lỗi, thêm lịch nhắc buổi tối (19:00–23:00 cùng ngày hoặc hôm sau) để bạn đăng nhập xử lý."
+    } else {
+        "If regular sync fails, add a 19:00–23:00 calendar entry on the same or next night reminding you to sign in and resolve the issue."
+    };
     let btn_create = if vi { "Tạo phiên" } else { "Create session" };
 
     let mut sessions_html = String::new();
@@ -123,6 +133,16 @@ pub fn render_dashboard_page(
       <input type="date" name="range_end" class="field-input font-mono tabular-nums">
     </label>
     <p class="text-xs leading-5 text-muted-foreground sm:col-span-3">{rolling_create_note}</p>
+    <div class="sm:col-span-3 rounded-xl bg-background px-4 py-3 hairline-border">
+      <input type="hidden" name="notify_on_sync_error_submitted" value="1">
+      <label class="flex items-start gap-2.5 cursor-pointer">
+        <input type="checkbox" name="notify_on_sync_error" value="1" checked class="mt-0.5 h-4 w-4 rounded accent-primary">
+        <span class="space-y-0.5">
+          <span class="block text-[13px] font-medium text-foreground">{lbl_notify_err}</span>
+          <span class="block text-xs leading-5 text-muted-foreground">{desc_notify_err}</span>
+        </span>
+      </label>
+    </div>
     <div class="flex flex-wrap items-center justify-between gap-3 sm:col-span-3">
       <button type="submit" class="btn-primary">{btn_create}</button>
       <span class="font-mono text-xs text-muted-foreground">{schedule_note}</span>
@@ -206,7 +226,7 @@ pub fn render_dashboard_page(
             };
             let btn_save_token = if vi { "Cập nhật token" } else { "Save token" };
             let range_title = if vi { "Khoảng thời gian lịch" } else { "Calendar date range" };
-            let btn_save_range = if vi { "Lưu khoảng thời gian" } else { "Save date range" };
+            let btn_save_range = if vi { "Lưu cài đặt" } else { "Save settings" };
             let btn_reset_rolling = if vi {
                 "Dùng tự động 5 tháng tới"
             } else {
@@ -231,6 +251,7 @@ pub fn render_dashboard_page(
                     r#"<button type="submit" name="reset_rolling" value="1" formnovalidate class="btn-quiet">{btn_reset_rolling}</button>"#
                 )
             };
+            let notify_checked = if s.notify_on_sync_error { "checked" } else { "" };
             let exports_title = if vi { "Tệp đã xuất" } else { "Generated exports" };
             let no_exports_note = if vi {
                 "Chưa có tệp xuất nào. Đăng nhập cổng EduOne và nhấn Đồng bộ ngay."
@@ -433,6 +454,16 @@ pub fn render_dashboard_page(
             <span class="block text-xs font-medium text-secondary">{lbl_to}</span>
             <input type="date" name="range_end" value="{r_end}" required class="field-input bg-card font-mono text-xs tabular-nums">
           </label>
+          <div class="sm:col-span-2 rounded-lg bg-card px-3.5 py-3 hairline-border">
+            <input type="hidden" name="notify_on_sync_error_submitted" value="1">
+            <label class="flex items-start gap-2.5 cursor-pointer">
+              <input type="checkbox" name="notify_on_sync_error" value="1" {notify_checked} class="mt-0.5 h-4 w-4 rounded accent-primary">
+              <span class="space-y-0.5">
+                <span class="block text-xs font-medium text-foreground">{lbl_notify_err}</span>
+                <span class="block text-[11px] leading-4 text-muted-foreground">{desc_notify_err}</span>
+              </span>
+            </label>
+          </div>
           <div class="flex flex-wrap gap-2 sm:col-span-2">
             <button type="submit" class="btn-quiet">{btn_save_range}</button>
             {reset_rolling_btn}

@@ -115,6 +115,10 @@ pub fn err_resp(status: StatusCode, code: &str, msg: &str) -> (StatusCode, Json<
     )
 }
 
+fn default_notify_on_sync_error() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 pub struct CreateSessionRequest {
     pub id: String,
@@ -122,12 +126,14 @@ pub struct CreateSessionRequest {
     pub owner_id: Option<i64>,
     #[serde(default)]
     pub label: String,
-    #[serde(default)]
+    #[serde(default, alias = "rangeStart")]
     pub range_start: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "rangeEnd")]
     pub range_end: Option<String>,
-    #[serde(default = "default_sync_interval")]
+    #[serde(default = "default_sync_interval", alias = "syncIntervalHours")]
     pub sync_interval_hours: f64,
+    #[serde(default = "default_notify_on_sync_error", alias = "notifyOnSyncError")]
+    pub notify_on_sync_error: bool,
 }
 
 #[derive(Deserialize)]
@@ -461,13 +467,14 @@ pub async fn create_session_handler(
     let interval = sanitize_interval(payload.sync_interval_hours, state.config.sync_interval_hours);
     match state
         .database
-        .create_session(
+        .create_session_with_options(
             &payload.id,
             owner_id,
             &payload.label,
             range_start.as_deref(),
             range_end.as_deref(),
             interval,
+            payload.notify_on_sync_error,
         )
         .await
     {
@@ -935,12 +942,14 @@ pub async fn status_handler(State(state): State<AppState>) -> impl IntoResponse 
 
 #[derive(Deserialize)]
 pub struct PatchSessionRequest {
-    #[serde(default)]
+    #[serde(default, alias = "rangeStart")]
     pub range_start: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "rangeEnd")]
     pub range_end: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "syncIntervalHours")]
     pub sync_interval_hours: Option<f64>,
+    #[serde(default, alias = "notifyOnSyncError")]
+    pub notify_on_sync_error: Option<bool>,
 }
 
 pub async fn patch_session_handler(
@@ -970,13 +979,19 @@ pub async fn patch_session_handler(
             .unwrap_or(state.config.sync_interval_hours),
         state.config.sync_interval_hours,
     );
+    let notify_on_sync_error = payload
+        .notify_on_sync_error
+        .unwrap_or(existing.notify_on_sync_error);
     if let Err(e) = state
         .database
-        .update_session_settings(&id, start.as_deref(), end.as_deref(), interval)
+        .update_session_settings(&id, start.as_deref(), end.as_deref(), interval, notify_on_sync_error)
         .await
     {
         tracing::error!("patch_session db error: {e}");
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.").into_response();
+    }
+    if existing.notify_on_sync_error && !notify_on_sync_error {
+        state.sync_engine.clear_sync_error_notification(&id).await;
     }
     match state.database.get_session_by_id(&id).await {
         Ok(Some(updated)) => ok_resp(serde_json::json!(updated)).into_response(),

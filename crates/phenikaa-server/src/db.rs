@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     range_start TEXT,
     range_end TEXT,
     sync_interval_hours REAL,
+    notify_on_sync_error INTEGER NOT NULL DEFAULT 1,
     last_sync_at TEXT,
     last_sync_status TEXT,
     last_sync_error TEXT,
@@ -148,6 +149,7 @@ pub struct Session {
     pub range_start: Option<String>,
     pub range_end: Option<String>,
     pub sync_interval_hours: Option<f64>,
+    pub notify_on_sync_error: bool,
     pub last_sync_at: Option<String>,
     pub last_sync_status: Option<String>,
     pub last_sync_error: Option<String>,
@@ -168,6 +170,7 @@ impl<'r> FromRow<'r, SqliteRow> for Session {
             range_start: row.try_get("range_start")?,
             range_end: row.try_get("range_end")?,
             sync_interval_hours: row.try_get("sync_interval_hours")?,
+            notify_on_sync_error: row.try_get::<i64, _>("notify_on_sync_error").unwrap_or(1) != 0,
             last_sync_at: row.try_get("last_sync_at")?,
             last_sync_status: row.try_get("last_sync_status")?,
             last_sync_error: row.try_get("last_sync_error")?,
@@ -371,6 +374,21 @@ impl Database {
                 .await?;
         }
 
+        let has_notify_col = sqlx::query("PRAGMA table_info(sessions)")
+            .fetch_all(&pool)
+            .await?
+            .iter()
+            .any(|row| {
+                row.try_get::<String, _>("name")
+                    .is_ok_and(|n| n == "notify_on_sync_error")
+            });
+        if !has_notify_col {
+            sqlx::query(
+                "ALTER TABLE sessions ADD COLUMN notify_on_sync_error INTEGER NOT NULL DEFAULT 1",
+            )
+            .execute(&pool)
+            .await?;
+        }
         Ok(Self { pool })
     }
 
@@ -501,6 +519,29 @@ impl Database {
         range_end: Option<&str>,
         sync_interval_hours: f64,
     ) -> Result<Session, DbError> {
+        self.create_session_with_options(
+            id,
+            owner_id,
+            label,
+            range_start,
+            range_end,
+            sync_interval_hours,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_with_options(
+        &self,
+        id: &str,
+        owner_id: i64,
+        label: &str,
+        range_start: Option<&str>,
+        range_end: Option<&str>,
+        sync_interval_hours: f64,
+        notify_on_sync_error: bool,
+    ) -> Result<Session, DbError> {
         if self.get_session_by_owner(owner_id).await?.is_some() {
             return Err(DbError::OwnerSessionExists);
         }
@@ -509,8 +550,8 @@ impl Database {
         sqlx::query(
             r#"INSERT INTO sessions (
                 id, owner_user_id, label, status, range_start, range_end,
-                sync_interval_hours, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                sync_interval_hours, notify_on_sync_error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(id)
         .bind(owner_id)
@@ -519,6 +560,7 @@ impl Database {
         .bind(range_start)
         .bind(range_end)
         .bind(sync_interval_hours)
+        .bind(if notify_on_sync_error { 1 } else { 0 })
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
@@ -640,6 +682,7 @@ impl Database {
         range_start: Option<&str>,
         range_end: Option<&str>,
         sync_interval_hours: f64,
+        notify_on_sync_error: bool,
     ) -> Result<(), DbError> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
@@ -647,12 +690,14 @@ impl Database {
                 range_start = ?,
                 range_end = ?,
                 sync_interval_hours = ?,
+                notify_on_sync_error = ?,
                 updated_at = ?
             WHERE id = ?"#,
         )
         .bind(range_start)
         .bind(range_end)
         .bind(sync_interval_hours)
+        .bind(if notify_on_sync_error { 1 } else { 0 })
         .bind(&now)
         .bind(session_id)
         .execute(&self.pool)
@@ -1169,6 +1214,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session.status, STATUS_PENDING_LOGIN);
+        assert!(session.notify_on_sync_error, "sync error alerts default to on");
+
+        db.update_session_settings("sess-1", None, None, 24.0, false)
+            .await
+            .unwrap();
+        let toggled = db.get_session_by_id("sess-1").await.unwrap().unwrap();
+        assert!(!toggled.notify_on_sync_error);
+        db.update_session_settings("sess-1", None, None, 24.0, true)
+            .await
+            .unwrap();
 
         db.update_session_sync_result(
             "sess-1",
