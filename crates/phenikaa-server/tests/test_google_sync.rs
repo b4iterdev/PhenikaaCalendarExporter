@@ -779,3 +779,108 @@ async fn test_update_google_access_token_if_matching_does_not_resurrect_disconne
     assert!(!updated);
     assert!(db.get_google_connection("sess-race").await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_backfill_google_connections_from_grants_copies_legacy_calendar_id_and_is_idempotent() {
+    use phenikaa_server::google::{backfill_google_connections_from_grants, APP_CREATED_SCOPE};
+
+    let temp = tempdir().unwrap();
+    let db = Database::connect(temp.path().join("backfill.db")).await.unwrap();
+    let vault = TokenVault::new(&fernet::Fernet::generate_key()).unwrap();
+
+    // User 1: legacy Google-login user with google_user_grants + google_calendar_state, no google_connections
+    let u1 = db.get_or_create_user("google:legacy-1", "Legacy One").await.unwrap();
+    db.create_session("sess-bf-1", u1.id, "Old QLDT", None, None, 24.0)
+        .await
+        .unwrap();
+    let creds1 = serde_json::json!({
+        "access_token_encrypted": vault.encrypt("bf-at-1"),
+        "refresh_token_encrypted": vault.encrypt("bf-rt-1"),
+        "has_refresh": true,
+        "scope": format!("openid email profile {APP_CREATED_SCOPE}"),
+        "expires_at": "2099-01-01T00:00:00Z",
+    });
+    db.save_google_user_grant(u1.id, "legacy-1", "u1@example.com", &vault.encrypt(&creds1.to_string()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO google_calendar_state (session_id, calendar_id, migration_state, updated_at) VALUES (?, ?, 'app_calendar_ready', '2026-10-01T00:00:00Z')",
+    )
+    .bind("sess-bf-1")
+    .bind("legacy-cal-123@group.calendar.google.com")
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // User 2: disconnected (sync_enabled = 0) -> must be skipped
+    let u2 = db.get_or_create_user("google:legacy-2", "Disconnected").await.unwrap();
+    db.create_session("sess-bf-2", u2.id, "Disc", None, None, 24.0).await.unwrap();
+    db.save_google_user_grant_with_sync(
+        u2.id,
+        "legacy-2",
+        "u2@example.com",
+        &vault.encrypt(&creds1.to_string()),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // User 3: granular opt-out (missing calendar scope) -> must be skipped
+    let u3 = db.get_or_create_user("google:legacy-3", "NoScope").await.unwrap();
+    db.create_session("sess-bf-3", u3.id, "NoScope", None, None, 24.0).await.unwrap();
+    let creds3 = serde_json::json!({
+        "access_token_encrypted": vault.encrypt("bf-at-3"),
+        "refresh_token_encrypted": vault.encrypt("bf-rt-3"),
+        "has_refresh": true,
+        "scope": "openid email profile",
+        "expires_at": "2099-01-01T00:00:00Z",
+    });
+    db.save_google_user_grant(u3.id, "legacy-3", "u3@example.com", &vault.encrypt(&creds3.to_string()))
+        .await
+        .unwrap();
+
+    // User 4: already has google_connections -> must not be overwritten
+    let u4 = db.get_or_create_user("google:legacy-4", "Existing").await.unwrap();
+    db.create_session("sess-bf-4", u4.id, "Existing", None, None, 24.0).await.unwrap();
+    db.save_google_user_grant(u4.id, "legacy-4", "u4@example.com", &vault.encrypt(&creds1.to_string()))
+        .await
+        .unwrap();
+    db.upsert_google_connection(
+        "sess-bf-4",
+        &vault.encrypt("existing-at"),
+        &vault.encrypt("existing-rt"),
+        "Bearer",
+        APP_CREATED_SCOPE,
+        "2099-01-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
+    db.set_google_calendar_id("sess-bf-4", "existing-cal-456").await.unwrap();
+
+    // First backfill links only User 1 and copies legacy calendar_id
+    let count = backfill_google_connections_from_grants(&db, &vault).await.unwrap();
+    assert_eq!(count, 1);
+
+    let conn1 = db.get_google_connection("sess-bf-1").await.unwrap().expect("backfilled");
+    assert_eq!(vault.decrypt(&conn1.access_token_encrypted).unwrap(), "bf-at-1");
+    assert_eq!(vault.decrypt(&conn1.refresh_token_encrypted).unwrap(), "bf-rt-1");
+    assert_eq!(
+        conn1.calendar_id.as_deref(),
+        Some("legacy-cal-123@group.calendar.google.com")
+    );
+
+    assert!(db.get_google_connection("sess-bf-2").await.unwrap().is_none());
+    assert!(db.get_google_connection("sess-bf-3").await.unwrap().is_none());
+
+    let conn4 = db.get_google_connection("sess-bf-4").await.unwrap().unwrap();
+    assert_eq!(conn4.calendar_id.as_deref(), Some("existing-cal-456"));
+    assert_eq!(vault.decrypt(&conn4.refresh_token_encrypted).unwrap(), "existing-rt");
+
+    // User 1 is now targeted by list_unmigrated_google_sessions
+    let targets = db.list_unmigrated_google_sessions(None).await.unwrap();
+    assert!(targets.iter().any(|(s, _)| s.id == "sess-bf-1"));
+
+    // Second backfill is a no-op (idempotent)
+    let second = backfill_google_connections_from_grants(&db, &vault).await.unwrap();
+    assert_eq!(second, 0);
+}

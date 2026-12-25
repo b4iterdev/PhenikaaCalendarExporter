@@ -252,7 +252,41 @@ pub async fn link_google_grant_to_session(
             &tokens.expires_at,
         )
         .await?;
+    let has_cal_id = database
+        .get_google_connection(session_id)
+        .await?
+        .and_then(|c| c.calendar_id)
+        .is_some_and(|c| !c.trim().is_empty());
+    if !has_cal_id {
+        if let Some(legacy_cal_id) = database.get_google_calendar_state_id(session_id).await? {
+            database
+                .set_google_calendar_id(session_id, &legacy_cal_id)
+                .await?;
+        }
+    }
     Ok(true)
+}
+
+pub async fn backfill_google_connections_from_grants(
+    database: &Database,
+    vault: &TokenVault,
+) -> Result<usize, GoogleError> {
+    let candidates = database
+        .list_sessions_missing_google_connection_with_grant()
+        .await?;
+    let mut linked = 0usize;
+    for (session_id, owner_user_id) in candidates {
+        match link_google_grant_to_session(database, vault, owner_user_id, &session_id).await {
+            Ok(true) => linked += 1,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    "failed to backfill Google Calendar connection for session {session_id}: {err}"
+                );
+            }
+        }
+    }
+    Ok(linked)
 }
 
 pub fn source_key(event: &CalendarEvent) -> String {
