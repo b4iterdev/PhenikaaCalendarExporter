@@ -866,6 +866,39 @@ impl Database {
         Ok(())
     }
 
+    pub async fn get_google_calendar_state_id(&self, session_id: &str) -> Result<Option<String>, DbError> {
+        let row = sqlx::query("SELECT calendar_id FROM google_calendar_state WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let cal_id = row
+            .and_then(|r| r.try_get::<Option<String>, _>("calendar_id").ok().flatten())
+            .filter(|s| !s.trim().is_empty());
+        Ok(cal_id)
+    }
+
+    pub async fn list_sessions_missing_google_connection_with_grant(
+        &self,
+    ) -> Result<Vec<(String, i64)>, DbError> {
+        let rows = sqlx::query(
+            r#"SELECT s.id, s.owner_user_id
+               FROM sessions s
+               INNER JOIN google_user_grants g ON g.user_id = s.owner_user_id
+               LEFT JOIN google_connections gc ON gc.session_id = s.id
+               WHERE gc.session_id IS NULL AND g.sync_enabled != 0
+               ORDER BY s.owner_user_id ASC, s.created_at ASC"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let sid: String = row.try_get("id")?;
+            let owner_id: i64 = row.try_get("owner_user_id")?;
+            out.push((sid, owner_id));
+        }
+        Ok(out)
+    }
+
     pub async fn list_all_google_sessions(
         &self,
     ) -> Result<Vec<(Session, GoogleConnection)>, DbError> {

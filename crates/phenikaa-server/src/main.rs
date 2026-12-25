@@ -347,6 +347,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return run_send_test_event(&database, google_service.as_ref(), &args[2..]).await;
     }
 
+    match phenikaa_server::google::backfill_google_connections_from_grants(&database, &vault).await {
+        Ok(n) if n > 0 => tracing::info!(
+            "Backfilled {n} Google Calendar connection(s) from existing Google sign-in grants"
+        ),
+        Ok(_) => {}
+        Err(err) => tracing::warn!(
+            "Failed to backfill Google Calendar connections from grants: {err}"
+        ),
+    }
+
     let sync_engine = Arc::new(SyncEngine::new(
         config.clone(),
         database.clone(),
